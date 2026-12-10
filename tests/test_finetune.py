@@ -1,5 +1,8 @@
 import csv
+import json
+import os
 import pickle
+import signal
 from pathlib import Path
 
 import numpy as np
@@ -583,3 +586,61 @@ def test_save_every_and_the_losses_of_every_epoch(setup, mode):
     assert "command    " in text.split("\n")[1] and "train loss  valid loss" in text
     assert "lr 3.00e-03" in text              # LR["adam"] for naive and multihead
     assert s["drift"] and "drift      from the foundation on 1 structures: force MAE" in text
+
+
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGUSR2"])
+def test_a_signal_saves_the_model_and_ends_cleanly(setup, monkeypatch, sig):
+    out = setup / "sig"
+    seen = []
+    real = finetune.lr_at
+
+    def lr_at(step, *a, **kw):
+        if step == 2 and not seen:
+            seen.append(step)
+            os.kill(os.getpid(), getattr(signal, sig))
+        return real(step, *a, **kw)
+    monkeypatch.setattr(finetune, "lr_at", lr_at)
+    before = signal.getsignal(signal.SIGTERM)
+    s = finetune.main(["--foundation", str(setup / "found.pt"), "--train", str(setup / "train.xyz"),
+                       "--epochs", "6", "--batch-size", "2", "--device", "cpu", "--dtype", "float64",
+                       "--valid-fraction", "0", "--out", str(out), "--replay", "none"])
+    assert signal.getsignal(signal.SIGTERM) is before
+    assert s["interrupted"] and s["steps"] == 3 and s["epochs_run"] < 6
+    assert json.loads((out / "summary.json").read_text())["interrupted"]
+    load(out / "model.pt")
+
+
+def _ft_args(setup, out, epochs="6"):
+    return ["--foundation", str(setup / "found.pt"), "--train", str(setup / "train.xyz"),
+            "--epochs", epochs, "--batch-size", "2", "--device", "cpu", "--dtype", "float64",
+            "--valid-fraction", "0", "--out", str(out), "--replay", "none"]
+
+
+def test_a_stop_flag_does_not_outlive_a_main_call(setup, monkeypatch):
+    real = finetune.lr_at
+    monkeypatch.setattr(finetune, "lr_at", lambda step, *a, **kw: (os.kill(os.getpid(), signal.SIGTERM) if step == 1 else None,
+                                                                    real(step, *a, **kw))[1])
+    assert finetune.main(_ft_args(setup, setup / "a"))["interrupted"]
+    monkeypatch.setattr(finetune, "lr_at", real)
+    s = finetune.main(_ft_args(setup, setup / "b", "2"))
+    assert "interrupted" not in s and s["epochs_run"] == 2
+
+
+def test_a_second_signal_aborts_at_once(setup, monkeypatch):
+    real = finetune.lr_at
+
+    def lr_at(*a, **kw):
+        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return real(*a, **kw)
+    monkeypatch.setattr(finetune, "lr_at", lr_at)
+    s = finetune.main(_ft_args(setup, setup / "c"))
+    assert s["interrupted"] and s["steps"] == 0
+
+
+def test_a_signal_during_setup_raises(setup, monkeypatch):
+    monkeypatch.setattr(finetune, "make_batch", lambda *a, **kw: pytest.fail("trained"))
+    real = finetune.torch.manual_seed
+    monkeypatch.setattr(finetune.torch, "manual_seed", lambda n: (os.kill(os.getpid(), signal.SIGTERM), real(n))[1])
+    with pytest.raises(KeyboardInterrupt):
+        finetune.main(_ft_args(setup, setup / "d"))

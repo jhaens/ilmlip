@@ -6,7 +6,7 @@ Python 3.12 or newer.
 
 ```sh
 pip install ilmlip                # model, training, fine-tuning (PyTorch)
-pip install "jax[cuda12]>=0.11.2,<0.12"  # molecular dynamics on the GPU
+pip install "ilmlip[cuda12]"      # molecular dynamics on the GPU: JAX with the matching CUDA 12 plugin
 pip install "ilmlip[fused]"       # optional: cuEquivariance kernels for MD and training
 pip install "ilmlip[wandb]"       # optional: live tracking (or "ilmlip[mlflow]")
 pip install "ilmlip[d3]"          # optional: the D3 dispersion correction (LGPL-3.0)
@@ -270,6 +270,8 @@ python -m ilmlip.finetune --foundation S.pt --train data.xyz --init run/model.pt
 - `--wise N` writes the runs to `member_00`, `member_01`, … and their average to `model.pt`, `log.txt` and `summary.json`.
 - Replay structures drawn for the run are saved as `replay_set.extxyz` and `drift_test_set.extxyz`.
 
+**Signals.** `SIGTERM` and `SIGUSR2` (LSF's run-limit warning) stop the run at the next batch boundary: the best epoch so far is saved as `model.pt`, `summary.json` gets `"interrupted": true`, and the exit code is 0. A second signal aborts at once with `KeyboardInterrupt`, as does a signal during setup, before the first step.
+
 ### finetune prepare-replay
 
 ```sh
@@ -374,6 +376,7 @@ fused kernels.
 | `--compile-mode` | `default`, or `reduce-overhead`: replay the step as CUDA graphs | `default` |
 | `--edge-bucket` | with `--compile`: pad the pairs of a batch to a multiple of this, so that shapes repeat | `8192` |
 | `--log-every` | steps between log lines | `50` |
+| `--progress-every` | seconds between progress lines (step, epoch, loss, elapsed, ETA); `0` disables | `600` |
 | `--val-every` | steps between validations (with `--epochs` also at every epoch end) | `2000` |
 | `--val-batches` | size of the validation sample, in batches of `--batch-structs` | `50` |
 | `--ckpt-every` | steps between checkpoints | `2000` |
@@ -523,6 +526,7 @@ More in the docs of [wandb leet](https://docs.wandb.ai/models/ref/cli/wandb-leet
 | `ILMLIP_MODELS` | folders of model files (separated by `:`, `;` on Windows), searched first |
 | `ILMLIP_REPO` | the model repository to download from: a raw-file URL or a local folder |
 | `ILMLIP_BUILD` | where the C++ engine is compiled to. Default: `build/` of a writable clone, else `$XDG_CACHE_HOME/ilmlip/build` (`~/.cache/ilmlip/build`) |
+| `ILMLIP_BUILD_TIMEOUT` | seconds the C++ engine's compiler may run, and a build lock held by another process may be waited for (positive number, default 1800) |
 | `ILMLIP_CPU_BLOCK` | atoms per readout block of the C++ engine, rounded to a multiple of 6 in 6 … 504 (tuning; default 48, or 96 for wide readouts) |
 | `ILMLIP_JAX_EDGE_GROUP` | JAX engine, fused kernels (tuning): bonds of an atom that the bond-sum kernel handles together. Default: 4 for models with up to 16 message channels (`n_message`), else 2; a positive integer overrides it. With the fused kernels, neighbour-table widths are multiples of 4 when it is unset, and of the given value when that is above 2. The results do not change |
 | `ILMLIP_JAX_HOST_MEMORY` | JAX engine: the compiled step writes its result to pinned host memory instead of copying it afterwards. Default: on for a GPU, off for a CPU; `off` or `0` switches it off, `out` switches it on, `io` also reads the positions from host memory |

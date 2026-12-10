@@ -1,6 +1,7 @@
 """The JAX engine (JaxCalculator) against the torch model: kernels, neighbour lists, precision, bounds."""
 import inspect
 import json
+import sys
 
 import numpy as np
 import pytest
@@ -752,3 +753,35 @@ def test_read_columns_is_a_slice_when_the_rows_read_come_first():
         select, Wr = jax_md._read_columns(W)
         assert Wr.shape[0] % 4 == 0 and np.abs(select(x) @ Wr - x @ W).max() <= 1e-14
         assert ("gather" in str(jax.make_jaxpr(select)(x))) == gather
+
+
+def gpu_model(monkeypatch, reason):
+    monkeypatch.setattr(jax_md, "_fused_warned", False)
+    monkeypatch.setattr(jax_md, "fused_unavailable", lambda: reason)
+    jm = from_torch(tiny(), "float64")
+    jm.device = type("Device", (), {"platform": "gpu"})()
+    return jm
+
+
+def test_fused_unavailable_gives_the_reason(monkeypatch):
+    monkeypatch.setattr(jax_md, "_start_backend", lambda: "cpu")
+    assert "no GPU" in jax_md.fused_unavailable() and not jax_md.fused_available()
+    monkeypatch.setattr(jax_md, "_start_backend", lambda: "gpu")
+    monkeypatch.setitem(sys.modules, "cuequivariance_jax", None)
+    assert "cuequivariance_jax" in jax_md.fused_unavailable() and not jax_md.fused_available()
+
+
+def test_auto_kernels_on_a_gpu_without_the_fused_ones_warn_once(monkeypatch):
+    jm = gpu_model(monkeypatch, "OSError: libcue_ops.so missing")
+    with pytest.warns(RuntimeWarning, match="libcue_ops.so missing") as w:
+        calc = JaxCalculator(jm, background_compile=False)
+        JaxCalculator(jm, background_compile=False)
+    assert calc.kernels == "xla" and len(w) == 1
+
+
+def test_no_fused_warning_for_xla_or_the_cpu(monkeypatch, recwarn):
+    jm = gpu_model(monkeypatch, "ImportError: missing")
+    assert JaxCalculator(jm, kernels="xla", background_compile=False).kernels == "xla"
+    cpu = from_torch(tiny(), "float64")
+    assert JaxCalculator(cpu).kernels == "xla"
+    assert not [w for w in recwarn if "fused" in str(w.message)]

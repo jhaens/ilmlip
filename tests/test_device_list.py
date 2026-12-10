@@ -23,6 +23,17 @@ N_PAD, CAP = 128, 1 << 17
 
 
 def random_structure(kind, rng):
+    while True:
+        at = _random_structure(kind, rng)
+        try:
+            close = len(host_neighbours(at.positions, at.cell.array, at.pbc & at.cell.array.any(1), 0.2)[0])
+        except ValueError:
+            continue
+        if not close:
+            return at
+
+
+def _random_structure(kind, rng):
     if kind == "triclinic":                      # positions outside the cell, any order
         at = Atoms("H" * int(rng.integers(30, 110)), pbc=True,
                    cell=np.eye(3) * rng.uniform(8, 14, 3) + rng.normal(0, 1.0, (3, 3)))
@@ -236,3 +247,12 @@ def test_neighbour_list_option():
     calc = JaxCalculator(jm, kernels="xla")
     results(calc, structures()["nacl"])
     assert calc.neighbour_list == "host" and "plan" not in calc._nl
+
+
+def test_a_structure_with_too_many_bins_uses_host_lists():
+    m = tiny()
+    at = Atoms("HCO", positions=[[0, 0, 0], [5e3, 4e3, 3e3], [1e4, 1e4, 1e4]])
+    assert jax_md._plan_key(at.positions, at.cell.array, at.pbc, 3, 8, 1 << 10, 4.0, 1.0, False, (0, 0)) is None
+    calc = JaxCalculator(from_torch(m, "float64"), kernels="xla", skin=1.0, neighbour_list="device")
+    assert close(results(calc, at), results(JaxCalculator(from_torch(m, "float64"), kernels="xla", skin=1.0), at))
+    assert calc._nl["plan"] is None

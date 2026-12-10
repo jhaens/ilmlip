@@ -40,7 +40,7 @@
 
 ```sh
 pip install ilmlip                # model, training, fine-tuning (PyTorch)
-pip install "jax[cuda12]=0.11.2"  # molecular dynamics on the GPU
+pip install "ilmlip[cuda12]"  # molecular dynamics on the GPU (JAX with the matching CUDA 12 plugin)
 ```
 
 ## Molecular dynamics

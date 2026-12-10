@@ -26,13 +26,17 @@ def called(module, argv):
     _called = None if argv is None else [sys.executable, "-m", module, *map(str, argv)]
 
 
+def command():
+    """The calling command, quoted so that it can be pasted."""
+    return shlex.join(_called or getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])
+
+
 def header():
     """The calling command (quoted so that it can be pasted), host, ilmlip and torch versions."""
     import torch
     from . import __version__
-    argv = _called or getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv]
     git = git_hash()
-    return [f"command    {shlex.join(argv)}",
+    return [f"command    {command()}",
             f"host       {platform.node()}; python {platform.python_version()}, torch {torch.__version__}, "
             f"ilmlip {__version__}" + (f" ({git})" if git else "")]
 

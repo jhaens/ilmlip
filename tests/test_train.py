@@ -953,3 +953,94 @@ def test_lr_adamw_sets_only_the_adamw_part(tmp_path, capsys, monkeypatch):
     with pytest.raises(SystemExit, match="lr-adamw"):
         train.main(recipe_args(tmp_path, tmp_path / "b", "--optimizer", "adamw", "--lr-adamw", "3e-4",
                                "--stop-after", "1"))
+
+
+def test_validation_leaves_out_non_finite_labels():
+    m = tiny()
+    rng = np.random.default_rng(0)
+    graphs = []
+    for at in (bulk("Si", "diamond", a=5.43), bulk("NaCl", "rocksalt", a=5.64)):
+        g = graph(at, m.rcut, m.species)
+        o = m(collate([g]))
+        g["energy"] = float(o["energy"][0]) + 0.01
+        g["forces"] = o["forces"].detach().numpy() + rng.normal(0, 0.01, (len(at), 3))
+        graphs.append(g)
+    bad = dict(graphs[1], energy=np.nan, forces=np.full_like(graphs[1]["forces"], np.nan))
+    batch = lambda gs: dict(collate(gs), src=torch.zeros(len(gs), dtype=torch.long))
+    only = train.validate(m, [batch(graphs[:1])], src_names=["a", "b"])
+    got = train.validate(m, [batch([graphs[0], bad])], src_names=["a", "b"])
+    assert got == pytest.approx(only, rel=1e-12) and np.isfinite(list(got.values())).all()
+    assert train.validate(m, [batch([bad])]) == {}
+
+
+@pytest.mark.parametrize("names", [None, ["a", "b"]])
+def test_validation_with_all_forces_or_all_energies_non_finite(names):
+    m = tiny()
+    g = graph(bulk("Si", "diamond", a=5.43), m.rcut, m.species)
+    o = m(collate([g]))
+    g["energy"], g["forces"] = float(o["energy"][0]) + 0.01, o["forces"].detach().numpy() + 0.01
+    batch = lambda gs: dict(collate(gs), src=torch.zeros(len(gs), dtype=torch.long))
+    ok = train.validate(m, [batch([g])], src_names=names)
+    no_f = train.validate(m, [batch([dict(g, forces=np.full_like(g["forces"], np.nan))])], src_names=names)
+    assert no_f["e_mae"] == pytest.approx(ok["e_mae"]) and np.isnan(no_f["f_mae"]) and np.isnan(no_f["f_rmse"])
+    no_e = train.validate(m, [batch([dict(g, energy=np.nan)])], src_names=names)
+    assert no_e["f_mae"] == pytest.approx(ok["f_mae"]) and np.isnan(no_e["e_mae"]) and np.isnan(no_e["e_rmse"])
+
+
+def test_resume_with_other_settings_warns_and_keeps_the_old_hparams(tmp_path, capsys):
+    make_data(tmp_path / "data")
+    (tmp_path / "hp.json").write_text(json.dumps(dict(hparams=HP)))
+    run = tmp_path / "a"
+    train.main(recipe_args(tmp_path, run, "--stop-after", "4"))
+    before = (run / "hparams.json").read_text()
+    capsys.readouterr()
+    train.main(recipe_args(tmp_path, run, "--lr", "1e-3", "--warmup", "3"))
+    out = capsys.readouterr().out
+    assert out.count("settings differ from the checkpoint") == 1
+    block = out.split("[warn] settings differ")[1].split("[resume]")[0]
+    assert "lr: 0.005 -> 0.001" in block and "warmup: 2 -> 3" in block and "epochs" not in block
+    assert (run / "hparams.4.json").read_text() == before
+    assert json.loads((run / "hparams.json").read_text())["lr"] == 1e-3
+    capsys.readouterr()
+    train.main(recipe_args(tmp_path, run, "--lr", "1e-3", "--warmup", "3", "--epochs", "3"))
+    out = capsys.readouterr().out
+    block = out.split("[warn] settings differ")[1].split("[resume]")[0]
+    assert "epochs: 2 -> 3" in block and "lr:" not in block
+
+
+def test_a_failed_run_says_how_to_resume(tmp_path, monkeypatch, capsys):
+    make_data(tmp_path / "data")
+    (tmp_path / "hp.json").write_text(json.dumps(dict(hparams=HP)))
+    real = train.lr_at
+
+    def fails_at_5(step, *a, **k):
+        if step == 5:
+            raise RuntimeError("boom")
+        return real(step, *a, **k)
+
+    monkeypatch.setattr(train, "lr_at", fails_at_5)
+    argv = recipe_args(tmp_path, tmp_path / "a", "--progress-every", "0.001")
+    with pytest.raises(RuntimeError, match="boom"):
+        train.main(argv)
+    out = capsys.readouterr().out
+    assert "[progress] step" in out and "ETA" in out
+    assert "the last checkpoint is at step 5" in out
+    assert shlex.join([sys.executable, "-m", "ilmlip.train", *map(str, argv)]) in out
+    monkeypatch.setattr(train, "lr_at", real)
+    train.main(recipe_args(tmp_path, tmp_path / "b", "--stop-after", "2"))
+    out = capsys.readouterr().out
+    assert "[progress]" not in out and "[hint]" not in out
+    with pytest.raises(Exception):
+        train.main(recipe_args(tmp_path, tmp_path / "c", "--packed", str(tmp_path / "missing")))
+    assert "[hint]" not in capsys.readouterr().out
+    real_step = train.lr_at
+
+    def signalled_at_3(step, *a, **k):
+        if step == 3:
+            train._on_signal(signal.SIGTERM, None)
+        return real_step(step, *a, **k)
+
+    monkeypatch.setattr(train, "lr_at", signalled_at_3)
+    train.main(recipe_args(tmp_path, tmp_path / "d"))
+    out = capsys.readouterr().out
+    assert "[hint]" in out and "the last checkpoint is at step" in out

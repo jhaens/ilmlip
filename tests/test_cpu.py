@@ -18,7 +18,7 @@ from ase.md.verlet import VelocityVerlet
 
 from conftest import CONFIGS, SHAPES, SPECIES, close, results, structures, tiny
 from ilmlip.calculator import TorchCalculator, load_calculator
-from ilmlip.cpu import CpuCalculator, CpuModel, library, reverse_pairs
+from ilmlip.cpu import CpuCalculator, CpuModel, close_pairs, library, reverse_pairs
 from ilmlip.model import ILMlip, collate, graph
 from ilmlip.verlet import host_neighbours
 from test_bounds import CASES as BOUND_CASES, dense
@@ -320,3 +320,125 @@ def test_build_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(cpu, "__file__", str(installed / "cpu.py"))
     assert cpu.build_dir() == tmp_path / "cache" / "ilmlip" / "build"
     assert not (installed.parent / "build").exists()
+
+
+def _coincident(distance):
+    return Atoms("NaCl", positions=[[0, 0, 0], [distance, 0, 0]], cell=[8, 8, 8], pbc=True)
+
+
+@pytest.mark.parametrize("make", [lambda m: CpuCalculator(m, dtype="float64"),
+                                  lambda m: TorchCalculator(m, dtype="float64")])
+def test_coincident_atoms_raise(make):
+    calc = make(tiny())
+    at = _coincident(1e-6)
+    at.calc = calc
+    with pytest.raises(ValueError, match="coincident"):
+        at.get_potential_energy()
+    at = _coincident(0.9)
+    at.calc = calc
+    assert np.isfinite(at.get_potential_energy())
+
+
+def test_cpu_model_rejects_overlap_between_list_builds():
+    calc = CpuCalculator(tiny(), dtype="float64", skin=1.0)
+    at = _coincident(0.5)
+    at.calc = calc
+    at.get_potential_energy()
+    built = calc._nl
+    at.positions[1, 0] -= 0.45
+    with pytest.raises(ValueError, match="coincident"):
+        at.get_potential_energy()
+    assert calc._nl is built
+
+
+def test_close_pairs_cover_overlaps():
+    pos = np.array([[0.0, 0, 0], [0.5, 0, 0], [3.0, 0, 0]])
+    off = np.array([0, 2, 4, 6])
+    cj = np.array([1, 2, 0, 2, 0, 1], np.int32)
+    csh = np.zeros((6, 3))
+    rows, idx = close_pairs(pos, off, cj, csh, 1.0)
+    assert list(idx) == [0, 2] and list(rows) == [0, 1]
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "-5", "nan", "inf"])
+def test_build_timeout_validated(monkeypatch, tmp_path, value):
+    monkeypatch.setenv("ILMLIP_BUILD", str(tmp_path / "build"))
+    monkeypatch.setenv("ILMLIP_BUILD_TIMEOUT", value)
+    with pytest.raises(ValueError, match="ILMLIP_BUILD_TIMEOUT"):
+        library()
+
+
+def test_interrupted_compile_kills_group_and_removes_temp(tmp_path, monkeypatch):
+    monkeypatch.setenv("CXX", str(_fake_compiler(tmp_path, "echo x > \"$(for a; do l=$a; done; echo $l)\"\nsleep 60\n")))
+    monkeypatch.setenv("ILMLIP_BUILD", str(tmp_path / "build"))
+    import subprocess
+    import time
+    real = subprocess.Popen.communicate
+
+    def boom(self, *a, **k):
+        if "-o" in self.args and not k.get("timeout") is None:
+            k.pop("timeout")
+            time.sleep(0.3)
+            raise KeyboardInterrupt
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", boom)
+    with pytest.raises(KeyboardInterrupt):
+        library()
+    assert not [f for f in (tmp_path / "build").iterdir() if f.suffix == ".so"]
+
+
+def test_nan_forces_raise(monkeypatch):
+    calc = CpuCalculator(tiny(), dtype="float64", compute_stress=False)
+    real = calc.model.compute
+
+    def nan_forces(*args, **kw):
+        e, e_atom, f, vir, nb = real(*args, **kw)
+        f[0, 0] = np.nan
+        return e, e_atom, f, vir, nb
+
+    monkeypatch.setattr(calc.model, "compute", nan_forces)
+    at = _coincident(2.0)
+    at.calc = calc
+    with pytest.raises(FloatingPointError, match="forces"):
+        at.get_forces()
+
+
+def _fake_compiler(tmp_path, body):
+    cxx = tmp_path / "fakecxx"
+    cxx.write_text("#!/bin/sh\n[ \"$1\" = --version ] && { echo fake 1; exit 0; }\n"
+                   "for a; do [ \"$a\" = -x ] && exit 1; done\n" + body)
+    cxx.chmod(0o755)
+    return cxx
+
+
+def test_hung_compiler_times_out_and_cleans_up(tmp_path, monkeypatch):
+    monkeypatch.setenv("CXX", str(_fake_compiler(tmp_path, "sleep 60\n")))
+    monkeypatch.setenv("ILMLIP_BUILD", str(tmp_path / "build"))
+    monkeypatch.setenv("ILMLIP_BUILD_TIMEOUT", "1")
+    import time
+    t = time.monotonic()
+    with pytest.raises(RuntimeError, match="ILMLIP_BUILD_TIMEOUT"):
+        library()
+    assert time.monotonic() - t < 10
+    assert not [f for f in (tmp_path / "build").iterdir() if f.suffix == ".so"]
+
+
+def test_failed_compile_removes_temp_output(tmp_path, monkeypatch):
+    body = "for a; do last=$a; done\necho partial > \"$last\"\necho boom >&2\nexit 1\n"
+    monkeypatch.setenv("CXX", str(_fake_compiler(tmp_path, body)))
+    monkeypatch.setenv("ILMLIP_BUILD", str(tmp_path / "build"))
+    with pytest.raises(RuntimeError, match="boom"):
+        library()
+    assert not [f for f in (tmp_path / "build").iterdir() if f.suffix == ".so"]
+
+
+def test_build_lock_wait_times_out(tmp_path, monkeypatch):
+    import fcntl
+    monkeypatch.setenv("ILMLIP_BUILD", str(tmp_path / "build"))
+    monkeypatch.setenv("ILMLIP_BUILD_TIMEOUT", "1")
+    (tmp_path / "build").mkdir()
+    with open(tmp_path / "build" / ".lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match=r"\.lock"):
+            library()

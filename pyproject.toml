@@ -33,6 +33,7 @@ Models = "https://github.com/jhaens/ilmlip-models"
 
 [project.optional-dependencies]
 jax = ["jax>=0.11.2,<0.12"]
+cuda12 = ["jax[cuda12]>=0.11.2,<0.12"]
 fused = ["jax>=0.11.2,<0.12", "cuequivariance>=0.12", "cuequivariance-torch>=0.12", "cuequivariance-jax>=0.12", "cuequivariance-ops-torch-cu12>=0.12; sys_platform == 'linux'", "cuequivariance-ops-jax-cu12>=0.12; sys_platform == 'linux'"]
 wandb = ["wandb"]
 mlflow = ["mlflow"]

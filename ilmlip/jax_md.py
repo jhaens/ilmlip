@@ -511,16 +511,35 @@ def _start_backend():
     return jax.default_backend()
 
 
-def fused_available():
-    """True when the fused CUDA kernels can run here."""
+def fused_unavailable():
+    """None when the fused CUDA kernels can run here, else the reason why not."""
     try:
         if _start_backend() != "gpu":
-            return False
+            return "JAX has no GPU backend"
         import cuequivariance_jax  # noqa: F401
         import cuequivariance_ops_jax  # noqa: F401
-    except Exception:
-        return False
-    return True
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def fused_available():
+    """True when the fused CUDA kernels can run here."""
+    return fused_unavailable() is None
+
+
+_fused_warned = False
+
+
+def warn_fused_unavailable(reason, stacklevel=3):
+    """The one warning per process that kernels='auto' (or 'fused') on a GPU runs XLA instead."""
+    global _fused_warned
+    if _fused_warned:
+        return
+    _fused_warned = True
+    warnings.warn(f"the fused GPU kernels (cuEquivariance) are unavailable ({reason}): XLA kernels instead "
+                  "(pip install cuequivariance-jax cuequivariance-ops-jax-cu12)", RuntimeWarning,
+                  stacklevel=stacklevel)
 
 
 def _cuex_call(dt, method):
@@ -1315,13 +1334,19 @@ def _pair_bins(pos, valid, cell, pbc, cutoff, xp):
     return b.astype(np.int32), wrap.astype(np.int32), n.astype(np.int32), reach.astype(np.int32)
 
 
+_MAX_BINS = 1 << 25
+
+
 def _plan_key(ref, h, pbc, n, n_pad, cap, rcut, skin, ordered, wide):
     """The static sizes of _build_pairs for a structure, from the bins of its host-built list
-    (positions ref, cell h) with room to grow; None for a singular periodic cell."""
+    (positions ref, cell h) with room to grow; None for a singular periodic cell or when the
+    bins would exceed _MAX_BINS."""
     pbc = tuple(bool(p) for p in pbc)
     if any(pbc) and abs(np.linalg.det(h)) < 1e-9:
         return None
     b, _, nb, reach = _pair_bins(ref, np.ones(n, bool), h, pbc, rcut + skin, np)
+    if np.prod(nb, dtype=np.float64) > _MAX_BINS:
+        return None
     most = int(np.bincount(b[:, 0] + nb[0] * (b[:, 1] + nb[1] * b[:, 2])).max())
     return (n_pad, cap, pbc, tuple(int(r) for r in reach), padded_size(1.5 * int(np.prod(nb)), granule=64),
             padded_size(1.25 * most + 2, granule=8), ordered, wide)
@@ -1655,9 +1680,11 @@ class JaxCalculator(VerletCalculator):
         if neighbour_list not in ("host", "device"):
             raise ValueError(f"neighbour_list must be 'host' or 'device', got {neighbour_list!r}")
         on_gpu = model.device.platform == "gpu"
-        fused = on_gpu and fused_available()
+        reason = fused_unavailable() if on_gpu else None
         if kernels == "auto":
-            kernels = "fused" if fused else "xla"
+            if reason is not None:
+                warn_fused_unavailable(reason)
+            kernels = "fused" if on_gpu and reason is None else "xla"
         if chunk_atoms not in (None, "auto") and int(chunk_atoms) and not kernels.startswith("fused"):
             warnings.warn(f"chunk_atoms={chunk_atoms} is ignored: only the fused kernels run in chunks",
                           RuntimeWarning)
