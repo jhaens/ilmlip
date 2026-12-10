@@ -15,6 +15,7 @@ import inspect
 import itertools
 import json
 import math
+import shutil
 import signal
 import time
 import warnings
@@ -31,6 +32,12 @@ from .model import DTYPES, ILMlip, set_dtype
 
 DELTA = dict(energy=0.05, forces=0.1, stress=0.01)     # Huber thresholds, eV/atom, eV/A, eV/A^3
 _STOP = False
+_SIGNALLED = False        # a signal asked for the stop
+_TRAINING = False        # the training loop has begun
+_SAVED = None            # step of the last checkpoint of this run
+RESUME_WATCH = ("steps", "epochs", "batch_atoms", "batch_structs", "schedule", "decay_frac", "warmup", "ema",
+                "loss", "loss_energy", "loss_forces", "loss_stress", "w_energy", "w_forces", "w_stress",
+                "grad_clip", "optimizer", "lr_adamw", "muon_momentum", "muon_rms")
 OLD_ARCH = ("rcut", "lmax", "lmax_feat", "n_basis", "n_channels", "product_order", "lmax_ind",
             "n_layers", "n_message", "hidden", "embed_dim", "zbl", "zbl_factor",
             "charge_spin", "max_charge", "max_spin")
@@ -40,9 +47,28 @@ ARCH_KEYS = set(inspect.signature(ILMlip.__init__).parameters) - {
 
 
 def _on_signal(signum, frame):
-    global _STOP
+    global _STOP, _SIGNALLED
     print(f"\n[signal] {signal.Signals(signum).name}: finishing the step, then a checkpoint", flush=True)
-    _STOP = True
+    _STOP = _SIGNALLED = True
+
+
+def resume_hint():
+    where = f"the last checkpoint is at step {_SAVED:,}" if _SAVED is not None else "no checkpoint was written yet"
+    return f"[hint] {where}; to continue, run the same command again:\n  {runinfo.command()}"
+
+
+def changed_settings(ck, args, h):
+    """'key: old -> new' for the watched settings that differ between the checkpoint's run and this one."""
+    old_args, old_h = ck.get("args") or {}, ck.get("hparams") or {}
+    new_args = vars(args)
+    rows = [(k, old_args[k], new_args.get(k)) for k in RESUME_WATCH if k in old_args]
+    rows += [(k, old_h[k], h.get(k)) for k in ("lr", "grad_clip") if k in old_h]
+    seen, out = set(), []
+    for k, a, b in rows:
+        if a != b and k not in seen:
+            seen.add(k)
+            out.append(f"  {k}: {a} -> {b}")
+    return out
 
 
 def lr_at(step, base, warmup, total, floor=0.02, schedule="cosine", decay_frac=0.2):
@@ -550,27 +576,29 @@ def validate(model, batches, with_stress=False, shift=None, src_names=None):
         if shift is not None:
             with torch.no_grad():
                 e_pred = e_pred + shift(b)
-        de = (e_pred - b["energy"]) / b["n_atoms_per_struct"]
-        df = out["forces"] - b["forces"]
+        ok_e, ok_f = torch.isfinite(b["energy"]), torch.isfinite(b["forces"]).all(1)
+        de = ((e_pred - b["energy"]) / b["n_atoms_per_struct"])[ok_e]
+        df = (out["forces"] - b["forces"])[ok_f]
         eae += de.abs().sum().item()
         ese += (de ** 2).sum().item()
         fae += df.abs().sum().item()
         fse += (df ** 2).sum().item()
         if shift is not None:
-            ref = shift.is_ref(b)
+            ref = shift.is_ref(b)[ok_e]
             for flag in (True, False):
                 m = ref == flag
                 grp[flag][0] += de[m].abs().sum().item()
                 grp[flag][1] += int(m.sum())
         if src_names:
-            src, ns = b["src"], len(src_names)
+            src, ns = b["src"][ok_e], len(src_names)
             e_s = torch.zeros(ns, dtype=de.dtype, device=de.device).index_add_(0, src, de.abs())
             n_s = torch.bincount(src, minlength=ns)
             fa = df.abs().sum(1)
-            f_s = torch.zeros(ns, dtype=fa.dtype, device=fa.device).index_add_(0, src[b["batch"]], fa)
-            a_s = torch.bincount(src[b["batch"]], minlength=ns) * 3
+            src_f = b["src"][b["batch"]][ok_f]
+            f_s = torch.zeros(ns, dtype=fa.dtype, device=fa.device).index_add_(0, src_f, fa)
+            a_s = torch.bincount(src_f, minlength=ns) * 3
             for k, (e1, n1, f1, a1) in enumerate(zip(e_s.tolist(), n_s.tolist(), f_s.tolist(), a_s.tolist())):
-                if n1:
+                if n1 or a1:
                     per[k] = [x + y for x, y in zip(per.get(k, [0.0, 0, 0.0, 0]), (e1, n1, f1, a1))]
         if with_stress:
             m = stress_mask(b)
@@ -579,13 +607,14 @@ def validate(model, batches, with_stress=False, shift=None, src_names=None):
                 sse += (ds ** 2).sum().item()
                 sae += ds.abs().sum().item()
                 n_sg += int(m.sum()) * 6
-        n_st += b["n_struct"]
-        n_at += b["forces"].numel()
+        n_st += int(ok_e.sum())
+        n_at += int(ok_f.sum()) * 3
     model.train()
-    if n_st == 0:
+    if n_st == 0 and n_at == 0:
         return {}
-    r = dict(e_mae=eae / n_st * 1000, e_rmse=(ese / n_st) ** 0.5 * 1000,
-             f_mae=fae / n_at * 1000, f_rmse=(fse / n_at) ** 0.5 * 1000)
+    nan = float("nan")
+    r = dict(e_mae=eae / n_st * 1000 if n_st else nan, e_rmse=(ese / n_st) ** 0.5 * 1000 if n_st else nan,
+             f_mae=fae / n_at * 1000 if n_at else nan, f_rmse=(fse / n_at) ** 0.5 * 1000 if n_at else nan)
     if n_sg:
         r["s_rmse"], r["s_mae"] = (sse / n_sg) ** 0.5 * 1000, sae / n_sg * 1000
     for flag, key in ((True, "e_mae_ref"), (False, "e_mae_other")):
@@ -594,7 +623,7 @@ def validate(model, batches, with_stress=False, shift=None, src_names=None):
     if len(per) > 1:
         for k, (e1, n1, f1, a1) in sorted(per.items()):
             name = src_names[k] if k < len(src_names) else str(k)
-            r[f"e_mae/{name}"], r[f"f_mae/{name}"] = e1 / n1 * 1000, f1 / max(a1, 1) * 1000
+            r[f"e_mae/{name}"], r[f"f_mae/{name}"] = e1 / n1 * 1000 if n1 else nan, f1 / a1 * 1000 if a1 else nan
     return r
 
 
@@ -702,6 +731,8 @@ def parse_args(argv=None):
                         "cell and strain stay float32); float32: no TF32; float64: double precision")
     g.add_argument("--seed", type=int, default=0)
     g.add_argument("--log-every", type=int, default=50)
+    g.add_argument("--progress-every", type=float, default=600,
+                   help="seconds between progress lines (step, epoch, loss, elapsed, ETA); 0 disables")
     g.add_argument("--val-every", type=int, default=2000)
     g.add_argument("--val-batches", type=int, default=50)
     g.add_argument("--ckpt-every", type=int, default=2000)
@@ -718,8 +749,8 @@ def parse_args(argv=None):
 
 def main(argv=None):
     runinfo.called("ilmlip.train", argv)
-    global _STOP
-    _STOP = False
+    global _STOP, _SAVED, _SIGNALLED, _TRAINING
+    _STOP, _SAVED, _SIGNALLED, _TRAINING = False, None, False, False
     args = parse_args(argv)
     signals = [signal.SIGINT, signal.SIGTERM]
     usr2 = getattr(signal, "SIGUSR2", None)          # LSF's run-limit warning; not on Windows
@@ -729,13 +760,17 @@ def main(argv=None):
     previous = {s: signal.signal(s, _on_signal) for s in signals}
     try:
         _train(args)
+    except Exception:
+        if _TRAINING:
+            print(resume_hint(), flush=True)
+        raise
     finally:
         for s, handler in previous.items():
             signal.signal(s, signal.SIG_DFL if handler is None else handler)
 
 
 def _train(args):
-    global _STOP
+    global _STOP, _TRAINING
     score_refs = [float(x) for x in args.score_refs.split(",")] if args.score_refs else None
     log = lambda *a: print(*a, flush=True)
     runinfo.show(log)
@@ -884,6 +919,7 @@ def _train(args):
     step, best, epoch, steps_per_epoch = 0, float("inf"), 0, None
     batch_in_epoch = resume_batches = 0
     hist_path, seconds = out / "history.jsonl", 0.0
+    changes = []
 
     if ckpt_path.exists():
         ck = torch.load(ckpt_path, map_location=device, weights_only=True)
@@ -900,6 +936,10 @@ def _train(args):
             log(f"[warn] weight decay {saved[0]['weight_decay']:g} of the checkpoint kept, not "
                 f"{h['weight_decay']:g} of {hp}")
         step, best, epoch = ck["step"], ck.get("best", float("inf")), ck.get("epoch", 0)
+        _SAVED = step
+        changes = changed_settings(ck, args, h)
+        if changes:
+            log("[warn] settings differ from the checkpoint's run, this run uses the new ones:\n" + "\n".join(changes))
         steps_per_epoch = ck.get("steps_per_epoch") or None
         train_loader.block = ck.get("shuffle_block", train_loader.block)
         if ema:
@@ -973,11 +1013,14 @@ def _train(args):
     log(f"[train] loss {args.loss}: {kE:g} x energy/atom + {kF:g} x forces"
         + (f" + {args.w_stress:g} x stress" if use_stress else "")
         + (f"; energy {lE}, forces {lF}, stress {lS}" if any((args.loss_energy, args.loss_forces, args.loss_stress)) else ""))
+    if changes and (out / "hparams.json").exists() and not (out / f"hparams.{step}.json").exists():
+        shutil.copy2(out / "hparams.json", out / f"hparams.{step}.json")
     (out / "hparams.json").write_text(json.dumps(h, indent=2))
     track = tracking.Tracker(args.track, out, dict(args=vars(args), hparams=h), args.track_project,
                              resume=ckpt_path.exists(), log=log)
 
     def save(tag="checkpoint", extra=None):
+        global _SAVED
         train_loader.check_counts()           # nothing saved from batches that lost edges
         payload = dict(model=model.state_dict(), optimizer=opt.state_dict(), step=step, best=best,
                        epoch=epoch, steps_per_epoch=steps_per_epoch, ema=ema.shadow if ema else None,
@@ -992,6 +1035,8 @@ def _train(args):
         tmp = out / f"{tag}.pt.tmp"
         torch.save(payload, tmp)
         tmp.replace(out / f"{tag}.pt")
+        if tag == "checkpoint":
+            _SAVED = step
 
     def run_validation():
         m = validate(model, val_loader, use_stress, shift, src_names if len(src_names) > 1 else None)
@@ -1035,7 +1080,8 @@ def _train(args):
     run_loss = torch.zeros((), dtype=torch.float64, device=device)   # read once per log line
     n_skip = torch.zeros((), device=device)
     run_n = seen_atoms = atoms_last = 0
-    t_last = t0
+    t_last = t_prog = t0
+    step_start = step
     fused_skip = bool(opt.param_groups[0].get("fused"))
     model.train()
     opt.zero_grad(set_to_none=True)
@@ -1049,6 +1095,7 @@ def _train(args):
         total_steps = steps_per_epoch * args.epochs
         log(f"[train] {args.epochs} epochs of ~{steps_per_epoch:,} steps -> {total_steps:,} steps")
 
+    _TRAINING = True
     while not _STOP:
         if (epoch >= args.epochs) if args.epochs else (step >= args.steps):
             break
@@ -1104,6 +1151,14 @@ def _train(args):
             if args.stop_after and step >= args.stop_after:
                 _STOP = True
 
+            if args.progress_every and time.time() - t_prog >= args.progress_every:
+                t_prog = time.time()
+                end = min(total_steps, args.stop_after) if args.stop_after else total_steps
+                eta = (f", ETA {(end - step) * (t_prog - t0) / (step - step_start) / 3600:.2f} h"
+                       if step > step_start and end > step else "")
+                log(f"[progress] step {step:,}/{total_steps:,}"
+                    + (f", epoch {epoch}/{args.epochs}" if args.epochs else "")
+                    + f", loss {run_loss.item() / max(run_n, 1):.5f}, elapsed {(t_prog - t0) / 3600:.2f} h" + eta)
             if step % args.log_every == 0:
                 now = time.time()
                 mean_loss = run_loss.item() / max(run_n, 1)
@@ -1147,6 +1202,8 @@ def _train(args):
 
     save("checkpoint")
     log(f"\n[done] {step:,} steps in {(time.time() - t0) / 3600:.2f} h, best {args.select_on} {best:.2f}")
+    if _SIGNALLED:
+        log(resume_hint())
     track.summary({f"best/{args.select_on}": best})
     track.close()
 

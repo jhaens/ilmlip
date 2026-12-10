@@ -20,6 +20,7 @@ import torch
 from ase.calculators.calculator import Calculator, PropertyNotImplementedError, all_changes
 
 from .model import DTYPES, NO_STRESS, collate, fold_charge_spin, graph, load, refuse_charge_spin, trained_dtype
+from .verlet import check_forces, check_overlap
 
 
 @contextlib.contextmanager
@@ -73,6 +74,8 @@ class TorchCalculator(Calculator):
         m = self.model
         g = graph(atoms, m.rcut, m.species)
         from . import vcut
+        bond = g["positions"][g["ind_j"]] - g["positions"][g["ind_i"]] + g["shift"]
+        check_overlap(np.linalg.norm(bond, axis=1))
         g = vcut.prune(g, m)
         return g
 
@@ -93,6 +96,7 @@ class TorchCalculator(Calculator):
                             energies=out["atomic_energy"].detach().cpu().double().numpy())
         if stress:
             self.results["stress"] = out["stress"][0].detach().cpu().double().numpy()
+        check_forces(self.results["forces"], self.results.get("stress"))
 
     def get_hessian(self, atoms=None, method="dense", k=6, chunk=16, tol=None):
         """d2E/dx2 in eV/A^2 at fixed cell and with the neighbour list of this geometry; atoms: the
@@ -185,7 +189,7 @@ def _usable(engine, device):
         if not devs:
             return "JAX is not installed (pip install jax)"
         if device == "cuda" and not any(d.platform == "gpu" for d in devs):
-            return "JAX sees no GPU (pip install 'jax[cuda12]')"
+            return 'JAX sees no GPU (pip install "ilmlip[cuda12]")'
         return None
     if engine == "torch":
         return None if device == "cpu" or torch.cuda.is_available() else "PyTorch cannot find GPU"
@@ -304,10 +308,9 @@ def _jax_calculator(model, device, kernels, dtype, charge, spin, options):
     else:
         model = jax_md.from_torch(model, dtype, charge, spin, device)
     on_gpu = model.device.platform == "gpu"
-    if on_gpu and kernels != "xla" and not jax_md.fused_available():
-        warnings.warn("the fused GPU kernels (cuEquivariance) are not installed: XLA kernels instead "
-                      "(pip install cuequivariance-jax cuequivariance-ops-jax-cu12)", RuntimeWarning,
-                      stacklevel=3)
+    reason = jax_md.fused_unavailable() if on_gpu and kernels != "xla" else None
+    if reason is not None:
+        jax_md.warn_fused_unavailable(reason)
         kernels = "xla"
     if not on_gpu:
         if kernels == "fused":

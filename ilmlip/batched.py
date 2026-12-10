@@ -234,7 +234,7 @@ class BatchedModel:
         plan = None
         if self.neighbour_list == "device":
             plan = _plan_key(pos, nl["cell"], nl["pbc"], nl["n"], n_pad, cap, nl["rcut"], skin, False, (0, 0))
-        return dict(n=nl["n"], n_pad=n_pad, mu=nl["mu"], numbers=atoms.numbers.copy(), pbc=atoms.pbc.copy(),
+        return dict(n=nl["n"], n_pad=n_pad, mu=nl["mu"], numbers=atoms.numbers.copy(), pbc=nl["pbc"].copy(),
                     plan=plan, cell=nl["cell"], h0=nl["cell"], ref=pos, skin=skin, rcut=nl["rcut"],
                     e0=c._e0[nl["mu"]], stress=nl["stress"], need=nl["need"], cand_cap=cap, dev=dev)
 
@@ -297,7 +297,7 @@ class BatchedModel:
         return (lay is not None and lay["sids"] == tuple(st and st["sid"] for st in lists)
                 and np.array_equal([len(p) for p in pos], lay["n"])
                 and np.array_equal(np.concatenate([a.numbers for a in structures]), lay["numbers"])
-                and np.array_equal([a.pbc for a in structures], lay["pbc"]))
+                and np.array_equal([a.pbc & a.cell.array.any(1) for a in structures], lay["pbc"]))
 
     def compute(self, structures, slots=None):
         """One dict per structure (ase.Atoms), in their order."""

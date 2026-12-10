@@ -32,6 +32,7 @@ import csv
 import itertools
 import json
 import math
+import signal
 import sys
 import time
 from pathlib import Path
@@ -519,6 +520,19 @@ def parser():
     return p
 
 
+_STOP = False
+_LOOPING = False
+
+
+def _on_signal(signum, frame):
+    global _STOP
+    if _STOP or not _LOOPING:                            # second signal, or no step to stop before
+        _STOP = True
+        raise KeyboardInterrupt
+    print(f"\n[signal] {signal.Signals(signum).name}: stopping before the next step and saving", flush=True)
+    _STOP = True
+
+
 def main(argv=None):
     runinfo.called("ilmlip.finetune", argv)
     argv = sys.argv[1:] if argv is None else list(argv)
@@ -530,12 +544,28 @@ def main(argv=None):
     if args.wise > 1:
         from .wise import wise
         return wise(args)
-    return fine_tune(args)
+    global _STOP, _LOOPING
+    _STOP = _LOOPING = False
+    # Ctrl-C already stops the loop as KeyboardInterrupt; SIGUSR2 is LSF's run-limit warning
+    signals = [signal.SIGTERM]
+    usr2 = getattr(signal, "SIGUSR2", None)
+    if usr2 is not None and signal.getsignal(usr2) is not signal.SIG_IGN:
+        signals.append(usr2)
+    try:
+        previous = {sig: signal.signal(sig, _on_signal) for sig in signals}
+    except ValueError:                                   # not the main thread
+        return fine_tune(args)
+    try:
+        return fine_tune(args)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
 
 
 def fine_tune(args, member=None, average_of=None, echo=True):
     """One fine-tune; member k of a --wise run; or, average_of = the finished members'
     directories, their weight average, evaluated like a fine-tune instead of trained."""
+    global _LOOPING
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     dtype, device = set_dtype(args.dtype), torch.device(args.device)
@@ -767,6 +797,7 @@ def fine_tune(args, member=None, average_of=None, echo=True):
     if member is not None:
         meta["wise_member"] = member
     step, epoch, best, best_epoch, best_sds = 0, 0, math.inf, 0, None
+    interrupted = False
     seen_atoms, t_train = 0, 0.0
     w_rep = (args.w_energy, args.w_forces, args.w_stress)
     if average_of:
@@ -820,12 +851,15 @@ def fine_tune(args, member=None, average_of=None, echo=True):
 
         run = torch.zeros(4, dtype=torch.float64, device=device)      # energy, forces, stress, replay terms
         n_ok = torch.zeros((), dtype=torch.long, device=device)
+        _LOOPING = True
         try:
             for epoch in range(1, args.epochs + 1):
                 t0 = time.time()
                 run.zero_()
                 n_ok.zero_()
                 for k, group in interleave([list(batches(t, args.batch_size, rng)) for t in trains]):
+                    if _STOP:
+                        raise KeyboardInterrupt
                     lr_now = lr_at(step, lr, warm, total)
                     for gp in opt.param_groups:
                         gp["lr"] = lr_now
@@ -890,6 +924,7 @@ def fine_tune(args, member=None, average_of=None, echo=True):
                     log(f"[stop] no finite loss in epoch {epoch}: the run has diverged")
                     break
         except KeyboardInterrupt:
+            interrupted = True
             if member is not None:
                 log("[stop] interrupted")
                 raise
@@ -922,11 +957,13 @@ def fine_tune(args, member=None, average_of=None, echo=True):
     summary = dict(meta, n_trainable=n_train, n_network=n_net, lr=lr, steps=step, epochs_run=epoch,
                    best_epoch=best_epoch, train_seconds=t_train,
                    atoms_per_second=seen_atoms / max(t_train, 1e-9), split_valid=split,
-                   n={n: len(gs) for n, _, gs in sets}, zero_shot=zero, fine_tuned=res, drift=drift)
+                   n={n: len(gs) for n, _, gs in sets}, zero_shot=zero, fine_tuned=res, drift=drift,
+                   **({"interrupted": True} if interrupted else {}))
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
     track.summary(dict(zero_shot=zero, fine_tuned=res, drift=drift, best_epoch=best_epoch))
     track.close()
-    log("saved      " + ", ".join(str(out / f) for f in files + [f for h, f in extra if h == "pt"]))
+    log(("saved (interrupted) " if interrupted else "saved      ")
+        + ", ".join(str(out / f) for f in files + [f for h, f in extra if h == "pt"]))
     log.fh.close()
     return summary
 

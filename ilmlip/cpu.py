@@ -16,11 +16,14 @@ import ctypes
 import fcntl
 import functools
 import hashlib
+import math
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import threading
+import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -29,7 +32,7 @@ import torch
 from ase.calculators.calculator import PropertyNotImplementedError, all_changes
 
 from .model import NO_STRESS, fold_charge_spin, load as load_torch, refuse_charge_spin, zbl_tables
-from .verlet import VerletCalculator, check_energy, check_finite
+from .verlet import MIN_DISTANCE, VerletCalculator, check_energy, check_finite, check_forces, check_overlap
 from . import vcut
 
 SRC = Path(__file__).with_name("csrc") / "cpu_engine.cpp"
@@ -93,6 +96,31 @@ def _flags(cxx, version):
     return FLAGS + (SPLIT_OFF if ok else [])
 
 
+def _build_timeout():
+    raw = os.environ.get("ILMLIP_BUILD_TIMEOUT") or "1800"
+    try:
+        t = float(raw)
+    except ValueError:
+        t = math.nan
+    if not (math.isfinite(t) and t > 0):
+        raise ValueError(f"ILMLIP_BUILD_TIMEOUT={raw!r}: must be a positive number of seconds")
+    return t
+
+
+def _acquire(lock, timeout, path):
+    """flock on an open file; OSError if the file system has none, RuntimeError after timeout s."""
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                raise RuntimeError(f"waited {timeout:g} s for the build lock {path} held by another "
+                                   "process (ILMLIP_BUILD_TIMEOUT)") from None
+            time.sleep(min(0.1, timeout / 10))
+
+
 def library():
     """Path of the engine built for this CPU (built on first use, one process at a time)."""
     cxx, version = _compiler()
@@ -104,17 +132,35 @@ def library():
     so = d / f"cpu_engine_{key}.so"
     if so.exists():
         return so
+    timeout = _build_timeout()
     with open(d / ".lock", "w") as lock:
-        with suppress(OSError):               # file systems without locks: build anyway
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            _acquire(lock, timeout, d / ".lock")
+        except OSError:                       # file systems without locks: build anyway
+            pass
         if so.exists():
             return so
         tmp = d / f".cpu_engine_{key}.{platform.node()}.{os.getpid()}.so"
         cmd = [cxx, *flags, str(SRC), "-o", str(tmp)]
-        p = subprocess.run(cmd, capture_output=True, text=True)
-        if p.returncode:
-            raise RuntimeError(f"compiling the CPU engine failed ({' '.join(cmd)}):\n{p.stderr[-4000:]}")
-        os.replace(tmp, so)
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 start_new_session=True)
+            try:
+                _, err = p.communicate(timeout=timeout)
+            except BaseException:
+                with suppress(OSError):
+                    os.killpg(p.pid, signal.SIGKILL)   # the driver's cc1plus would keep the pipes open
+                p.communicate()
+                raise
+            if p.returncode:
+                raise RuntimeError(f"compiling the CPU engine failed ({' '.join(cmd)}):\n{err[-4000:]}")
+            os.replace(tmp, so)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"compiling the CPU engine took more than {timeout:g} s "
+                               "(ILMLIP_BUILD_TIMEOUT)") from None
+        finally:
+            with suppress(OSError):
+                tmp.unlink()
     return so
 
 
@@ -327,6 +373,14 @@ def pack(m):
 _CREATE_LOCK = threading.Lock()     # the engine builds its harmonics tables in a global
 
 
+def close_pairs(pos, off, cj, csh, margin):
+    """(rows, candidates) of the pairs closer than margin now."""
+    rows = np.repeat(np.arange(len(pos)), np.diff(off))
+    bond = pos[cj] - pos[rows] + csh
+    idx = np.flatnonzero(np.einsum("ij,ij->i", bond, bond) < margin ** 2)
+    return rows[idx], idx
+
+
 class CpuModel:
     """A checkpoint (or ILMlip module) in the engine, float32 or float64."""
 
@@ -358,10 +412,11 @@ class CpuModel:
         if h:
             getattr(self._lib, f"vv_free_{self._t}")(h)
 
-    def compute(self, pos, mu, off, cj, csh, rev, n_threads=0):
+    def compute(self, pos, mu, off, cj, csh, rev, n_threads=0, near=None):
         """(energy, site energies, forces, virial (3, 3), bonds inside rcut) of one structure:
         positions (n, 3), species index per atom, candidate offsets (n + 1), neighbour, shift
-        vector (cand, 3) and reverse per candidate (see check_pairs).  Calls are serialised."""
+        vector (cand, 3) and reverse per candidate (see check_pairs).  near: (rows, candidates) of
+        the pairs that can come closer than MIN_DISTANCE (see close_pairs); default all.  Calls are serialised."""
         pos = np.ascontiguousarray(pos, np.float64)
         n = len(pos)
         mu, off = np.ascontiguousarray(mu, np.int32), np.ascontiguousarray(off, np.int64)
@@ -373,6 +428,10 @@ class CpuModel:
         if (pos.shape != (n, 3) or mu.shape != (n,) or off.shape != (n + 1,) or int(off[-1]) != nc
                 or rev.shape != (nc,) or csh.shape != (nc, 3)):
             raise ValueError("CPU engine: inconsistent array shapes")
+        rows, idx = (np.repeat(np.arange(n), np.diff(off)), slice(None)) if near is None else near
+        if nc and len(rows):
+            bond = pos[cj[idx]] - pos[rows] + csh[idx]
+            check_overlap(np.sqrt(np.einsum("ij,ij->i", bond, bond)))
         e, nb = np.zeros(1), np.zeros(1, np.int64)
         e_atom, forces, vir = np.empty(n), np.empty((n, 3)), np.empty(9)
         with self._lock:
@@ -469,7 +528,8 @@ class CpuCalculator(VerletCalculator):
         args = (np.ascontiguousarray(nl["mu"], np.int32), off, np.ascontiguousarray(j, np.int32),
                 np.ascontiguousarray(S @ nl["cell"], np.float64), np.ascontiguousarray(rev, np.int32))
         self.model.check_pairs(args[0], off, args[2], args[4])
-        st = dict(n=n, numbers=atoms.numbers.copy(), pbc=nl["pbc"], cell=nl["cell"], h0=nl["cell"], S=S,
+        near = close_pairs(pos, off, args[2], args[3], MIN_DISTANCE + nl["skin"])   # list is rebuilt before relative motion reaches skin
+        st = dict(n=n, near=near, numbers=atoms.numbers.copy(), pbc=nl["pbc"], cell=nl["cell"], h0=nl["cell"], S=S,
                   ref=pos, stress=nl["stress"], vol=nl["vol"], args=args, pos=np.zeros((n, 3), np.float64))
         return st, nl["need"]
 
@@ -506,10 +566,12 @@ class CpuCalculator(VerletCalculator):
         if not np.array_equal(st["cell"], h):
             self._set_cell(st, h)
         st["pos"][:] = atoms.positions
-        e, e_atom, forces, vir, nb = self.model.compute(st["pos"], *st["args"], n_threads=self.n_threads)
+        e, e_atom, forces, vir, nb = self.model.compute(st["pos"], *st["args"], n_threads=self.n_threads,
+                                                        near=st["near"])
         check_energy(e)
         self.n_edges = nb
         self.results = dict(energy=e, free_energy=e, forces=forces, energies=e_atom)
         if st["stress"]:
             sig = 0.5 * (vir + vir.T) / st["vol"]
             self.results["stress"] = np.array([sig[0, 0], sig[1, 1], sig[2, 2], sig[1, 2], sig[0, 2], sig[0, 1]])
+        check_forces(forces, self.results.get("stress"))

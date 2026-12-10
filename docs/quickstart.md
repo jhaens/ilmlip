@@ -18,7 +18,7 @@ What do you want to do? Each card jumps to a short recipe; most have a ready scr
 
 ```sh
 pip install ilmlip
-pip install "jax[cuda12]>=0.11.2,<0.12"  # MD on the GPU
+pip install "ilmlip[cuda12]"  # MD on the GPU (JAX with the matching CUDA 12 plugin)
 ```
 
 Optional packages: [reference](reference.html#install).
@@ -197,7 +197,7 @@ MODELS
 ENGINES
 - Default: the first that runs of JAX on a GPU, PyTorch on a GPU, C++
   on the CPU, JAX on the CPU, PyTorch on the CPU. device="cpu": C++,
-  else JAX, else PyTorch. JAX needs "jax[cuda12]" for the GPU; PyTorch
+  else JAX, else PyTorch. JAX needs "ilmlip[cuda12]" for the GPU; PyTorch
   CUDA alone gives the slow torch engine.
 - Fallbacks (GPU -> CPU, engine -> next, fused -> xla kernels) warn,
   except the default without a GPU; check calc.engine, .device,

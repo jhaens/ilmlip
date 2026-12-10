@@ -261,3 +261,16 @@ def test_all_options_in_one_call(kernels):
         assert abs(got["energy"] - e) <= 1e-11 * max(1.0, abs(e))
         assert np.abs(got["forces"] - f).max() <= 1e-11
         assert np.abs(got["stress"] - s).max() <= 1e-12
+
+
+def test_pbc_along_a_missing_cell_vector_counts_as_open():
+    model = from_torch(tiny(), "float64")
+    batched = BatchedModel(model, skin=0.3)
+    free = structures()["molecule"]
+    flagged = free.copy()
+    flagged.set_pbc(True)
+    ref = batched.compute([free])[0]["energy"]
+    n = batched.n_rebuilds
+    for _ in range(2):
+        assert batched.compute([flagged])[0]["energy"] == pytest.approx(ref, rel=1e-12)
+    assert batched.n_rebuilds == n

@@ -32,7 +32,7 @@ import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 
 from .jax_md import (_cast, _core_switch, _energy_fns, _method, _pair_tables, _zbl_pairs,  # noqa: E402
-                     fused_available, tables)
+                     fused_unavailable, tables, warn_fused_unavailable)
 from .model import DTYPES  # noqa: E402
 from .verlet import check_energy, padded_size  # noqa: E402
 from . import vcut  # noqa: E402
@@ -179,7 +179,10 @@ class ILMlipMLIAP(MLIAPUnified):
         T = _cast(self.tables, np.dtype(self.dtype))
         T["readout"] = [(jnp.asarray(w, dt), jnp.asarray(b, dt), act) for w, b, act in self.tables["readout"]]
         if kernels == "auto":
-            kernels = "fused" if fused_available() else "xla"
+            reason = fused_unavailable()
+            if reason is not None and jax.default_backend() == "gpu":
+                warn_fused_unavailable(reason, stacklevel=2)
+            kernels = "xla" if reason else "fused"
         if T["n_layers"] < 2:
             raise ValueError("the LAMMPS interface needs a model with two or more layers")
         stages = _stages(T, dt, None if kernels == "xla" else _method(kernels))

@@ -109,9 +109,10 @@ def host_neighbours(positions, cell, pbc, cutoff):
     cell = np.asarray(cell, float).reshape(3, 3)
     pbc = np.asarray(pbc, bool).reshape(3)
     plan = _slab_plan(positions, cell, pbc, cutoff)
-    if plan is not None:
-        return _slab_neighbours(positions, cell, pbc, cutoff, *plan)
-    return _vesin(positions, cell, pbc, cutoff)
+    out = (_slab_neighbours(positions, cell, pbc, cutoff, *plan) if plan is not None
+           else _vesin(positions, cell, pbc, cutoff))
+    check_overlap(out[3])
+    return out
 
 
 def check_finite(positions):
@@ -125,6 +126,25 @@ def check_finite(positions):
 def check_energy(e):
     if not np.isfinite(e):
         raise FloatingPointError(f"non-finite energy {e}")
+
+
+def check_forces(forces, stress=None):
+    for name, a in (("forces", forces), ("stress", stress)):
+        if a is None:
+            continue
+        with np.errstate(over="ignore", invalid="ignore"):
+            total = np.add.reduce(a, axis=None)
+        if not np.isfinite(total) and not np.isfinite(a).all():
+            raise FloatingPointError(f"non-finite {name}")
+
+
+MIN_DISTANCE = 0.1      # A; far below any contact, above which the engines' 1e-8 floor is irrelevant
+
+
+def check_overlap(d):
+    if len(d) and d.min() < MIN_DISTANCE:
+        raise ValueError(f"two atoms {float(d.min()):.3g} A apart (below {MIN_DISTANCE} A): "
+                         "coincident or overlapping atoms")
 
 
 def padded_size(n, per_octave=8, granule=128):
@@ -296,6 +316,7 @@ class VerletCalculator(Calculator):
                             energies=e_atom)
         if self._stressed(st):
             self.results["stress"] = np.asarray(head[1:7], float)
+        check_forces(self.results["forces"], self.results.get("stress"))
 
     def _snapshot(self, atoms):
         """self.atoms: the one copy of atoms that check_state compares against."""
@@ -352,7 +373,7 @@ class VerletCalculator(Calculator):
         h = atoms.cell.array
         return (st is not None and (same_atoms or (st["n"] == len(atoms)
                                                     and _same(st["numbers"], atoms.numbers)
-                                                    and _same_small(st["pbc"], atoms.pbc)))
+                                                    and _same_small(st["pbc"], atoms.pbc & h.any(1))))
                 # a changed cell is followed (_moved2) between non-singular cells
                 and (_same_small(st["cell"], h) or abs(np.linalg.det(st["h0"]) * np.linalg.det(h)) > 0))
 
@@ -464,7 +485,7 @@ class VerletCalculator(Calculator):
         counts = np.bincount(i[inside], minlength=n)
         vol = abs(float(np.linalg.det(cell)))
         return dict(n=n, n_pad=n_pad, mu=mu, cell=cell, pbc=pbc, i=i, j=j, S=S, order=order, rcut=rcut,
-                    need=int(counts.max(initial=0)), counts=counts, vol=vol,
+                    need=int(counts.max(initial=0)), counts=counts, vol=vol, skin=skin,
                     stress=self.compute_stress and vol > 0 and bool(pbc.any()))
 
     def _cand_cap(self, nl, old=None):

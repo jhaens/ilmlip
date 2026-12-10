@@ -539,3 +539,66 @@ def test_unknown_elements_are_named():
     from ilmlip.model import graph
     with pytest.raises(ValueError, match="Xe"):
         graph(Atoms("CuXe", positions=[[0, 0, 0], [2, 0, 0]]), 4.0, SPECIES)
+
+
+@needs_cxx
+def test_failed_build_still_falls_back_to_jax(tmp_path, monkeypatch):
+    pytest.importorskip("jax")
+    cxx = tmp_path / "hungcxx"
+    cxx.write_text("#!/bin/sh\n[ \"$1\" = --version ] && { echo fake 1; exit 0; }\n"
+                   "for a; do [ \"$a\" = -x ] && exit 1; done\nsleep 60\n")
+    cxx.chmod(0o755)
+    monkeypatch.setenv("CXX", str(cxx))
+    monkeypatch.setenv("ILMLIP_BUILD", str(tmp_path / "build"))
+    monkeypatch.setenv("ILMLIP_BUILD_TIMEOUT", "1")
+    with pytest.warns(RuntimeWarning, match="C\\+\\+ engine cannot be built"):
+        c = load_calculator(tiny(), device="cpu")
+    assert c.engine == "jax"
+
+
+@pytest.mark.parametrize("cell", [None, [0.0, 0.0, 5.0]])
+def test_open_axes_with_pbc_flags_do_not_rebuild_the_list(cell):
+    from ase.calculators.calculator import all_changes
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    from ilmlip.jax_md import JaxCalculator, from_torch
+    at = structures()["molecule"]
+    at.pbc = True
+    if cell is not None:
+        at.cell = np.diag(cell)
+    calc = JaxCalculator(from_torch(tiny(), "float64"), kernels="xla", skin=0.5)
+    rng = np.random.default_rng(2)
+    for _ in range(4):
+        at.positions += rng.normal(0, 0.01, at.positions.shape)
+        calc.calculate(at, ["energy"], all_changes)
+    assert calc.n_rebuilds == 1
+
+
+def test_one_calculator_switches_between_free_space_and_periodic_boxes():
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    from ilmlip.jax_md import JaxCalculator, from_torch
+    m = tiny()
+    mk = lambda: JaxCalculator(from_torch(m, "float64"), kernels="xla", skin=0.5)
+    mol = structures()["molecule"]
+    box, small = mol.copy(), mol.copy()
+    box.set_cell([9.0, 10.0, 11.0])
+    box.center()
+    box.pbc = True
+    small.set_cell([2.0, 2.2, 2.4])
+    small.pbc = True
+    calc = mk()
+    for at in (mol, box, mol, small, box):
+        a, b = results(calc, at), results(mk(), at)
+        assert np.abs(a - b).max() <= 1e-10 * max(1.0, np.abs(b).max())
+
+
+def test_unavailable_fused_kernels_on_a_gpu_warn_with_the_reason(monkeypatch):
+    jax_md = pytest.importorskip("ilmlip.jax_md")
+    monkeypatch.setattr(jax_md, "_fused_warned", False)
+    monkeypatch.setattr(jax_md, "fused_unavailable", lambda: "OSError: libcue_ops.so missing")
+    jm = jax_md.from_torch(tiny(), "float64")
+    jm.device = type("Device", (), {"platform": "gpu"})()
+    with pytest.warns(RuntimeWarning, match="libcue_ops.so missing"):
+        c = calc_module._jax_calculator(jm, "cuda", "fused", "float64", None, None, dict(background_compile=False))
+    assert c.kernels == "xla"
