@@ -274,6 +274,7 @@ def test_init_continues_every_head(setup):
         run("h3", "--init", str(setup / "h1" / "model.pt"))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("mode", ["naive", "lora", "multihead", "heads"])
 def test_the_compiled_step_is_the_eager_step(setup, mode, monkeypatch):
     real = torch.compile

@@ -40,6 +40,9 @@ mlflow = ["mlflow"]
 d3 = ["dftd3>=1.7"]
 test = ["pytest", "scipy", "jax>=0.11.2,<0.12", "cuequivariance>=0.12", "cuequivariance-torch>=0.12", "cuequivariance-jax>=0.12", "ipi>=3.3", "mlflow", "wandb", "dftd3>=1.7"]
 
+[dependency-groups]
+dev = ["pytest", "scipy", "pyyaml", "build", "twine", "jax>=0.11.2,<0.12"]
+
 [tool.setuptools.dynamic]
 version = { attr = "ilmlip.__version__" }
 
@@ -48,3 +51,6 @@ include = ["ilmlip", "ilmlip.*"]
 
 [tool.setuptools.package-data]
 ilmlip = ["configs/*.json", "csrc/*.cpp"]
+
+[tool.pytest.ini_options]
+markers = ["slow: long-running tests, run only with --full"]

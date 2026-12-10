@@ -21,9 +21,11 @@ jobs:
           python-version: "3.12"
       - name: tag matches the package version
         if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
         run: |
           version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' ilmlip/__init__.py)
-          tag="${{ github.event.release.tag_name }}"
+          tag="$TAG"
           echo "package $version, tag $tag"
           test "$tag" = "v$version"
       - name: build
@@ -36,9 +38,31 @@ jobs:
           name: dist
           path: dist/
 
+  smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - name: install the wheel in a fresh venv and run it from outside the checkout
+        run: |
+          uv venv "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv" --torch-backend cpu dist/*.whl
+          "$RUNNER_TEMP/venv/bin/python" tests/check_cpu_torch.py
+          cp tests/smoke_installed.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          ILMLIP_BUILD="$RUNNER_TEMP/build" venv/bin/python -I smoke_installed.py
+
   testpypi:
     if: github.event_name == 'workflow_dispatch'
-    needs: build
+    needs: [build, smoke]
     runs-on: ubuntu-latest
     environment:
       name: testpypi
@@ -57,7 +81,7 @@ jobs:
 
   pypi:
     if: github.event_name == 'release'
-    needs: build
+    needs: [build, smoke]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -85,4 +109,6 @@ jobs:
       - name: attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" dist/* --clobber --repo "${{ github.repository }}"
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "$REPO"

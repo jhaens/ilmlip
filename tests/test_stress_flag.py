@@ -52,6 +52,7 @@ def test_the_flag_comes_from_the_checkpoint(tmp_path):
     assert load(tmp_path / "old.pt")[0].stress                  # a checkpoint without the stress hyper-parameter
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("engine", ["torch", "jax", pytest.param("cpp", marks=needs_cxx)])
 def test_calculators_give_energy_and_forces_but_refuse_stress(tmp_path, engine):
     from ilmlip.cpu import CpuCalculator

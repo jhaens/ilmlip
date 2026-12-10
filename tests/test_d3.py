@@ -192,6 +192,7 @@ def task(calc, item):
     return k, atoms.get_potential_energy(), atoms.get_forces()
 
 
+@pytest.mark.slow
 def test_imap_adds_d3_in_the_task_processes():
     items = []
     for k in range(2):

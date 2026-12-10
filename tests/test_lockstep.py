@@ -54,6 +54,7 @@ def model():
     return BatchedModel(from_torch(tiny(), "float64"))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("split", [False, True])
 def test_lockstep_md_equals_md_one_at_a_time(split, monkeypatch):
     ref = list(structures().values())
@@ -113,6 +114,7 @@ def test_a_process_that_dies_ends_alone():
     assert sorted(done) == [0, 2, 3]
 
 
+@pytest.mark.slow
 def test_out_of_memory_halves_the_calls():
     batched = model()
     real, calls = batched._run, []

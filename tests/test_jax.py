@@ -29,7 +29,7 @@ pytestmark = pytest.mark.filterwarnings("error:fused kernels failed:RuntimeWarni
 
 
 @pytest.mark.parametrize("kernels", KERNELS)
-@pytest.mark.parametrize("shape", list(SHAPES))
+@pytest.mark.parametrize("shape", ["S", pytest.param("XL", marks=pytest.mark.slow)])
 @pytest.mark.parametrize("state", [None, (1, 2)])
 def test_matches_torch(kernels, shape, state):
     """float64 equal to torch, for S and XL shapes with and without charge and spin."""
@@ -468,6 +468,7 @@ CHUNKED = {
 }
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("case", CHUNKED)
 def test_chunks_equal_one_call(case, xla_for_fused):
     """Rows of the halo layers, gated one by one where there is a gate, give the energies and forces of the
@@ -495,6 +496,7 @@ def test_tables_carry_the_bounds():
     assert (T["bound"], T["feat_bound"], T["zbl_switch"]) == (16.0, None, 10.0)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("kernels", KERNELS)
 @pytest.mark.parametrize("case", BOUNDED)
 def test_bounded_matches_torch(case, kernels):
@@ -523,7 +525,8 @@ CONFIG_RUNS = [(name, variant) for variant, names in (
     ("rms", ["XS", "S", "M", "L", "XL", "XXL"]), ("shipped", ["S", "XL", "XXL"])) for name in names]
 
 
-@pytest.mark.parametrize("name,variant", CONFIG_RUNS)
+@pytest.mark.parametrize("name,variant", [pytest.param(n, v, marks=pytest.mark.slow) if n in ("L", "XL", "XXL") else (n, v)
+                                          for n, v in CONFIG_RUNS])
 def test_bounded_real_configuration(name, variant):
     """The configurations (taper, FiLM, shared pairs, back-flow, Gram readout, element cutoffs) with
     random weights, at the lattice and at 0.6 of it, under the squash setting (feat_bound) and the shipped one."""
@@ -730,6 +733,7 @@ def test_host_memory_is_on_by_default_for_a_gpu_only(monkeypatch):
         assert (jax_md._host_mode(Device("gpu")), jax_md._host_mode(Device("cpu"))) == (gpu, cpu), setting
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("kernels", KERNELS)
 @pytest.mark.parametrize("bounded", [False, True])
 def test_gram_projection_with_columns_not_a_multiple_of_4(kernels, bounded):

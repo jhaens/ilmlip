@@ -69,6 +69,23 @@ python -m ilmlip.train --packed dataset/ --hparams S --zbl --loss huber \
 
 More in [examples](https://github.com/jhaens/ilmlip/tree/main/examples).
 
+## Development
+
+```sh
+uv sync --group dev
+uv run pytest            # skips the tests marked slow
+uv run pytest --full     # runs everything
+```
+
+`uv sync --group dev` installs the PyPI build of torch, which on Linux is the CUDA build: about 18 nvidia/cuda packages and several GB. For a CPU-only development environment:
+
+```sh
+uv venv
+uv pip install --torch-backend cpu -e . pytest scipy pyyaml
+```
+
+`uv lock` refreshes `uv.lock`; CI checks it with `uv lock --check` and installs the locked versions of the dev group the same way, with the CPU build of torch.
+
 ## Citation
 
 If you use ILMlip, please cite the following [preprint](https://arxiv.org/abs/2611.33538)

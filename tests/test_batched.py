@@ -119,6 +119,7 @@ print("still running")
     assert "but the template has 4" in run.stderr
 
 
+@pytest.mark.slow
 def test_md_moves_start_background_rebuilds_and_stay_exact():
     model = from_torch(tiny(), "float64")
     calc = JaxCalculator(model, spatial_order=False)
@@ -185,6 +186,7 @@ def test_a_jump_beyond_half_the_skin_is_caught_on_the_device():
     assert batched.n_rebuilds == rebuilds + 1 and not moved2  # fixed cells: no host measurement
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("neighbour_list", ["host", "device"])
 def test_a_changing_cell_follows_the_host_check_and_stays_exact(neighbour_list):
     model = from_torch(tiny(), "float64")
@@ -198,6 +200,7 @@ def test_a_changing_cell_follows_the_host_check_and_stays_exact(neighbour_list):
     assert batched.n_rebuilds > len(structs)
 
 
+@pytest.mark.slow
 def test_device_lists_are_exact_and_replace_the_host_threads():
     model = from_torch(tiny(), "float64")
     calc = JaxCalculator(model, spatial_order=False)
@@ -228,6 +231,7 @@ def test_an_outgrown_plan_falls_back_to_the_host_list():
     assert batched._slots[0]["plan"] == plan and batched.neighbour_list == "device"
 
 
+@pytest.mark.slow
 def test_two_groups_in_flight_give_what_compute_gives():
     model = from_torch(tiny(), "float64")
     calc = JaxCalculator(model, spatial_order=False)

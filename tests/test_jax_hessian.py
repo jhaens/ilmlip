@@ -62,6 +62,7 @@ def test_matches_torch(name):
     assert rel(H, ref) <= 1e-11
 
 
+@pytest.mark.slow
 def test_chunks_atom_order_and_layer0_do_not_matter(monkeypatch):
     atoms = structures()["nacl"]
     calc = JaxCalculator(shared(), kernels="xla")
