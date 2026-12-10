@@ -154,6 +154,7 @@ def more_structures():
     return dict(structures(), mixed=mixed, cu=bulk("Cu", "fcc", a=3.6))
 
 
+@pytest.mark.slow
 @needs_jax
 @pytest.mark.parametrize("kernels", KERNELS)
 @pytest.mark.parametrize("shape", list(SHAPES))
@@ -192,6 +193,7 @@ def test_jax_verlet_list_follows_md():
     md_against_fresh_lists(JaxCalculator(from_torch(m, "float64"), kernels="xla", skin=0.3), m)
 
 
+@pytest.mark.slow
 @needs_jax
 def test_jax_device_list_has_the_pairs_of_their_cutoffs():
     from ilmlip.verlet import host_neighbours

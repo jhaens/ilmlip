@@ -13,7 +13,7 @@ from ase.build import bulk
 from ase.md.velocitydistribution import MaxwellBoltzmannDistribution
 from ase.md.verlet import VelocityVerlet
 
-from conftest import close, results, structures, tiny
+from conftest import KERNELS, close, results, structures, tiny
 from ilmlip import jax_md
 from ilmlip.calculator import TorchCalculator
 from ilmlip.jax_md import JaxCalculator, from_torch
@@ -227,7 +227,8 @@ def test_out_of_memory_leaves_the_lists_to_the_host(monkeypatch):
 
 
 def test_chunks_keep_host_lists():
-    pytest.importorskip("cuequivariance_jax")
+    if "fused-reference" not in KERNELS:
+        pytest.skip("cuequivariance-jax not usable")
     m = tiny()
     jm = from_torch(m, "float64")
     at = bulk("NaCl", "rocksalt", a=5.64).repeat((4, 4, 3))

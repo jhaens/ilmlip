@@ -574,6 +574,7 @@ def test_open_axes_with_pbc_flags_do_not_rebuild_the_list(cell):
     assert calc.n_rebuilds == 1
 
 
+@pytest.mark.slow
 def test_one_calculator_switches_between_free_space_and_periodic_boxes():
     jax = pytest.importorskip("jax")
     jax.config.update("jax_enable_x64", True)

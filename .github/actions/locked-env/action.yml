@@ -1,0 +1,28 @@
+name: locked environment
+description: Project environment from uv.lock with the CPU build of torch
+inputs:
+  python-version:
+    default: "3.12"
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@v10.4.2
+      with:
+        python-version: ${{ inputs.python-version }}
+        enable-cache: true
+        cache-dependency-glob: |
+          uv.lock
+          pyproject.toml
+    - shell: bash
+      env:
+        TORCH_BACKEND: cpu
+      run: |
+        echo "ILMLIP_BUILD=$HOME/ilmlip-build" >> "$GITHUB_ENV"
+        uv lock --check
+        uv venv
+        uv export --locked --group dev --no-emit-project --no-hashes --no-annotate \
+          | grep -viE '^(nvidia-|cuda-|triton)' > "$RUNNER_TEMP/locked.txt"
+        uv pip install --torch-backend "$TORCH_BACKEND" -r "$RUNNER_TEMP/locked.txt"
+        uv pip install --no-deps .
+    - shell: bash
+      run: uv run --no-sync python tests/check_cpu_torch.py

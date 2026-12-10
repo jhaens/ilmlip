@@ -438,6 +438,7 @@ def points():
     return {**structures(), **test_bounds.dense()}
 
 
+@pytest.mark.slow
 def test_unbounded_over_ranks():
     """The rank emulation itself: an unbounded model on structures cut into slabs, ghosts of ghosts included."""
     m = build(**CASES["all_3_layers"])
@@ -449,6 +450,7 @@ def test_unbounded_over_ranks():
         assert ranks[0].calls == [("forward", 12)] * 2 + [("reverse", 12)] * 2
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("case", test_bounds.CASES)
 def test_bounded_keywords_over_ranks(case):
     """Each bound alone and all together, in two and three layers: the gates of the ghost atoms, the squash,
@@ -466,6 +468,7 @@ CONFIGS = [("S", dict(bound=2.0, feat_bound=8.0), ("nacl", "triclinic", "nacl_ha
            ("L", dict(bound=2.0, feat_bound=8.0), ("nacl_half", "squeezed"))]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("name, bounds, names", CONFIGS, ids=["S-rms", "S-shipped", "L-rms"])
 def test_bounded_configurations_over_ranks(name, bounds, names):
     """The shipped configurations with random weights, bounds on (the S gate at kappa 16, the rest at 2) and

@@ -3,35 +3,222 @@ name: tests
 on:
   push:
     branches: [main]
+  # [full tests] in a commit message counts only on pushes to main; on a pull request it must be in the title
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
+    inputs:
+      test_mode:
+        description: short skips the tests marked slow, full runs everything
+        type: choice
+        options: [short, full]
+        default: short
+  schedule:
+    - cron: "17 3 * * 1"
 
 permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.ref }}
-  cancel-in-progress: true
+  group: tests-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTEST_ADDOPTS: -o faulthandler_timeout=900
 
 jobs:
-  cpu:
+  mode:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 2
+    outputs:
+      full: ${{ steps.mode.outputs.full }}
+    steps:
+      - id: mode
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.test_mode }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          full=false
+          if [ "$EVENT" = schedule ] || [ "$INPUT_MODE" = full ]; then full=true; fi
+          case "$COMMIT_MESSAGE $PR_TITLE" in *"[full tests]"*) full=true;; esac
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+          echo "full tests: $full"
+
+  lanes:
+    needs: mode
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            timeout: 25
+            files: >-
+              tests/test_model.py tests/test_products.py tests/test_data.py tests/test_dedup.py tests/test_docs.py tests/test_whitening.py tests/test_bounds.py tests/test_switches.py tests/test_stress_flag.py tests/test_d3.py tests/test_ci_lanes.py
+          - name: cpu-engine-calculator
+            timeout: 30
+            files: >-
+              tests/test_cpu.py tests/test_calculator.py tests/test_vcut.py
+          - name: jax
+            timeout: 60
+            files: >-
+              tests/test_jax.py tests/test_edge_group.py
+          - name: batched-lockstep-device-list
+            timeout: 40
+            files: >-
+              tests/test_batched.py tests/test_lockstep.py tests/test_device_list.py tests/test_jax_hessian.py
+          - name: train-finetune
+            timeout: 35
+            files: >-
+              tests/test_train.py tests/test_finetune.py tests/test_fused_torch.py
+          - name: lammps
+            timeout: 30
+            files: >-
+              tests/test_lammps.py
+    env:
+      OMP_NUM_THREADS: 4
+      FULL: ${{ needs.mode.outputs.full == 'true' && '--full' || '' }}
+      FILES: ${{ matrix.files }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: runner facts
+        run: |
+          nproc
+          free -g
+          lscpu | grep -E 'Model name|Thread|Core|Socket|MHz'
+      - name: CPU signature
+        run: echo "CPUSIG=$(grep -E '^(model name|flags|Features|CPU part)' /proc/cpuinfo | sort -u | sha1sum | cut -c1-12)" >> "$GITHUB_ENV"
+      - name: engine build cache
+        uses: actions/cache@v5
+        with:
+          path: ~/ilmlip-build
+          key: ilmlip-build-${{ runner.os }}-${{ runner.arch }}-${{ env.CPUSIG }}-${{ matrix.name }}-${{ hashFiles('ilmlip/csrc/**') }}
+      - uses: ./.github/actions/locked-env
+      - name: tests
+        run: uv run --no-sync pytest -q -p no:cacheprovider -rfEs $FULL $FILES
+
+  lowest:
+    needs: mode
+    if: needs.mode.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       OMP_NUM_THREADS: 4
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - name: install (CPU torch)
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+      - name: install the lowest declared versions
         run: |
-          pip install --extra-index-url https://download.pytorch.org/whl/cpu . pytest scipy "jax>=0.11.2,<0.12"
-          cd /tmp && python -c "import ilmlip; print(ilmlip.__version__, ilmlip.__file__)"
-      - name: core tests
-        run: >
-          pytest -q -p no:cacheprovider -rfEs
-          tests/test_model.py tests/test_products.py tests/test_data.py tests/test_dedup.py tests/test_docs.py
-          tests/test_whitening.py tests/test_bounds.py tests/test_cpu.py tests/test_switches.py tests/test_train.py
+          echo "ILMLIP_BUILD=$HOME/ilmlip-build" >> "$GITHUB_ENV"
+          uv venv
+          uv pip install numpy pytest scipy
+          uv pip install --torch-backend cpu --resolution lowest-direct ".[jax]"
+          uv pip list | grep -iE '^(torch|ase|vesin|numpy|jax) '
+      - name: installed versions are the declared floors
+        run: uv run --no-sync python tests/check_floors.py
+      - name: CPU build of torch
+        run: uv run --no-sync python tests/check_cpu_torch.py
+      - name: tests
+        run: uv run --no-sync pytest -q -p no:cacheprovider -rfEs tests/test_model.py tests/test_calculator.py tests/test_cpu.py tests/test_data.py tests/test_train.py
+
+  newest:
+    needs: mode
+    if: needs.mode.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: 4
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+      - name: install the newest allowed versions, ignoring uv.lock
+        run: |
+          echo "ILMLIP_BUILD=$HOME/ilmlip-build" >> "$GITHUB_ENV"
+          uv venv
+          uv pip install --upgrade --torch-backend cpu ".[jax]" pytest scipy pyyaml
+          uv pip list | grep -iE '^(torch|ase|vesin|numpy|jax) '
+      - name: CPU build of torch
+        run: uv run --no-sync python tests/check_cpu_torch.py
+      - name: tests
+        run: uv run --no-sync pytest -q -p no:cacheprovider -rfEs tests/test_model.py tests/test_calculator.py tests/test_cpu.py tests/test_data.py tests/test_train.py tests/test_jax.py
+
+  arm:
+    needs: mode
+    if: needs.mode.outputs.full == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      OMP_NUM_THREADS: 4
+    steps:
+      - uses: actions/checkout@v7
+      - name: CPU signature
+        run: echo "CPUSIG=$(grep -E '^(model name|flags|Features|CPU part)' /proc/cpuinfo | sort -u | sha1sum | cut -c1-12)" >> "$GITHUB_ENV"
+      - name: engine build cache
+        uses: actions/cache@v5
+        with:
+          path: ~/ilmlip-build
+          key: ilmlip-build-${{ runner.os }}-${{ runner.arch }}-${{ env.CPUSIG }}-arm-${{ hashFiles('ilmlip/csrc/**') }}
+      - uses: ./.github/actions/locked-env
+      - name: C++ engine tests
+        run: uv run --no-sync pytest -q -p no:cacheprovider -rfEs --full tests/test_cpu.py
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+      - name: build and check
+        run: |
+          uvx --from build pyproject-build
+          uvx twine check --strict dist/*
+      - name: install the wheel in a fresh venv
+        run: |
+          uv venv "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv" --torch-backend cpu dist/*.whl
+          "$RUNNER_TEMP/venv/bin/python" tests/check_cpu_torch.py
+      - name: smoke test from outside the checkout
+        run: |
+          cp tests/smoke_installed.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          ILMLIP_BUILD="$RUNNER_TEMP/build" venv/bin/python -I smoke_installed.py
+
+  gate:
+    if: always()
+    needs: [mode, lanes, lowest, newest, arm, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: every job succeeded or was skipped on purpose
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS"
+          echo "$RESULTS" | python3 -c '
+          import json, sys
+          needs = json.load(sys.stdin)
+          full = needs["mode"].get("outputs", {}).get("full") == "true"
+          always = ("mode", "lanes", "package") + (("lowest", "arm", "newest") if full else ())
+          bad = {k: v["result"] for k, v in needs.items() if v["result"] not in ("success", "skipped")}
+          bad.update({k: "skipped" for k in always if needs[k]["result"] == "skipped"})
+          sys.exit(f"not green: {bad}" if bad else 0)'

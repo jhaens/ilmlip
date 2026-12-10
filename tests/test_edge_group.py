@@ -4,7 +4,10 @@ import pytest
 
 jax = pytest.importorskip("jax")
 jax.config.update("jax_enable_x64", True)
-pytest.importorskip("cuequivariance_jax")
+from conftest import KERNELS
+
+if "fused-reference" not in KERNELS:
+    pytest.skip("cuequivariance-jax not usable", allow_module_level=True)
 import jax.numpy as jnp
 from ase.build import bulk
 

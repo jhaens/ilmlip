@@ -18,8 +18,21 @@ KERNELS = ["xla"]
 try:
     import cuequivariance_jax  # noqa: F401
     KERNELS.append("fused-reference")
-except ImportError:
+except (ImportError, OSError):     # OSError: no libcuda on a CPU runner
     pass
+
+
+def pytest_addoption(parser):
+    parser.addoption("--full", action="store_true", help="also run the tests marked slow")
+
+
+def pytest_collection_modifyitems(config, items):
+    if config.getoption("--full"):
+        return
+    skip = pytest.mark.skip(reason="slow; pass --full")
+    for item in items:
+        if "slow" in item.keywords:
+            item.add_marker(skip)
 
 
 def tiny(seed=0, charge_spin=False, lmax=2, lmax_feat=1, product_order=3, dtype=torch.float64, n_layers=2):

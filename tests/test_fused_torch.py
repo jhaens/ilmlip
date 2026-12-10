@@ -114,6 +114,7 @@ def test_calibration_agrees():
         assert rel(getattr(m, k), getattr(f, k)) < TOL, k
 
 
+@pytest.mark.slow
 def test_compiled_step_equals_the_torch_path(monkeypatch):
     """CompiledStep traces the position derivative with make_fx and compiles the graph; the gradient
     with respect to the weights then passes the polynomials' second derivative."""
