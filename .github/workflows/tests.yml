@@ -93,7 +93,7 @@ jobs:
       - name: CPU signature
         run: echo "CPUSIG=$(grep -E '^(model name|flags|Features|CPU part)' /proc/cpuinfo | sort -u | sha1sum | cut -c1-12)" >> "$GITHUB_ENV"
       - name: engine build cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ~/ilmlip-build
           key: ilmlip-build-${{ runner.os }}-${{ runner.arch }}-${{ env.CPUSIG }}-${{ matrix.name }}-${{ hashFiles('ilmlip/csrc/**') }}
@@ -166,7 +166,7 @@ jobs:
       - name: CPU signature
         run: echo "CPUSIG=$(grep -E '^(model name|flags|Features|CPU part)' /proc/cpuinfo | sort -u | sha1sum | cut -c1-12)" >> "$GITHUB_ENV"
       - name: engine build cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ~/ilmlip-build
           key: ilmlip-build-${{ runner.os }}-${{ runner.arch }}-${{ env.CPUSIG }}-arm-${{ hashFiles('ilmlip/csrc/**') }}
