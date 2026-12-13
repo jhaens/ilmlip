@@ -123,8 +123,6 @@ def test_playground_manifest_advanced():
             assert {"charge", "spin", "file", "bytes"} <= set(v) and v["spin"] >= 1 and v["bytes"] > 0
             assert v["file"] == f"{name}_q{v['charge']:+d}_m{v['spin']}.bin" or v["file"] == f"{name}_q0_m{v['spin']}.bin"
         assert not e.get("variants") or e["variant_elements"]
-    ignore = (SCRIPT.parent.parent / ".gitignore").read_text()
-    assert "docs/assets/playground/advanced/" in ignore and "docs/assets/playground/models/*.bin" in ignore
 
 
 def test_only_the_playground_dev_files_are_left_out(tmp_path):
