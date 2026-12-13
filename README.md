@@ -22,15 +22,18 @@
   <a href="https://jhaens.github.io/ilmlip/reference.html">API and CLI</a>
 </p>
 
-<table align="center" width="812">
-<tr>
-<td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://jhaens.github.io/ilmlip/assets/speed-gpu-dark.svg"><img src="https://jhaens.github.io/ilmlip/assets/speed-gpu-light.svg" alt="MD speed against system size on one NVIDIA B200" width="380"></picture></td>
-<td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://jhaens.github.io/ilmlip/assets/speed-cpu-dark.svg"><img src="https://jhaens.github.io/ilmlip/assets/speed-cpu-light.svg" alt="MD speed against system size on a laptop, 2 cores" width="380"></picture></td>
-</tr>
-<tr>
-<td colspan="2" align="center"><sub>Molecular dynamics of fcc Cu through ASE. GPU: the lines end where the B200's 183 GB run out; DPA-4.1C and DPA-4.1 are the Air-OAM models. CPU: two performance cores of an Intel Core Ultra 5 125U.</sub></td>
-</tr>
-</table>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://jhaens.github.io/ilmlip/assets/speed-gpu-dark.svg">
+    <img src="https://jhaens.github.io/ilmlip/assets/speed-gpu-light.svg" alt="MD speed against system size on one NVIDIA B200" width="400">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://jhaens.github.io/ilmlip/assets/speed-cpu-dark.svg">
+    <img src="https://jhaens.github.io/ilmlip/assets/speed-cpu-light.svg" alt="MD speed against system size on a laptop, 2 cores" width="400">
+  </picture>
+</p>
+
+<p align="center"><sub>Molecular dynamics of fcc Cu through ASE. GPU: the lines end where the B200's 183 GB run out; DPA-4.1C and DPA-4.1 are the Air-OAM models. CPU: two performance cores of an Intel Core Ultra 5 125U.</sub></p>
 
 ## Features
 
@@ -45,8 +48,8 @@
 Python 3.12 or newer.
 
 ```sh
-pip install ilmlip              # CPU: MD (C++ engine, needs g++ on Linux), fine-tuning
-pip install "ilmlip[cuda12]"    # NVIDIA GPU: MD with JAX and the CUDA 12 plugin
+pip install ilmlip                        # PyTorch & CPU engine
+pip install "ilmlip[cuda12]"      # fast JAX engine on CUDA
 ```
 
 Laptop, GPU and cluster: [Get started](https://jhaens.github.io/ilmlip/getstarted.html).
