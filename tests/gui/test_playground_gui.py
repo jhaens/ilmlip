@@ -222,7 +222,7 @@ def test_run_stop_reset(main):
     assert page.is_disabled("#run")
     page.wait_for_function("document.getElementById('frame').max > 3", timeout=60000)
     page.click("#stop")
-    page.wait_for_function("!document.getElementById('run').disabled", timeout=60000)
+    page.wait_for_function("document.getElementById('run')?.disabled === false", timeout=60000)
     assert page.is_disabled("#stop")
     assert 0 < int(page.get_attribute("#frame", "max")) < 1000
     # a short run finishes by itself
@@ -288,7 +288,7 @@ def test_hash_round_trip(boot):
     page.wait_for_function("location.hash.length > 1 && decodeURIComponent(location.hash).includes('\"t\":\"eos\"')", timeout=5000)
     assert boot["link"].errors == []
     page.reload()
-    page.wait_for_function("!document.getElementById('run').disabled", timeout=BOOT_MS)
+    page.wait_for_function("document.getElementById('run')?.disabled === false", timeout=BOOT_MS)
     assert page.input_value("#task") == "eos"
 
 
@@ -352,7 +352,7 @@ class TestEngine:
         setf(page, "every", "2")
         page.click("#run")
         page.wait_for_function("document.getElementById('stop').disabled === false", timeout=60000)
-        page.wait_for_function("!document.getElementById('run').disabled", timeout=BOOT_MS)
+        page.wait_for_function("document.getElementById('run')?.disabled === false", timeout=BOOT_MS)
         assert int(page.get_attribute("#frame", "max")) >= 5
         assert page.locator("#props tr").count() > 0
         assert "eV" in page.inner_text("#props") or "energy" in page.inner_text("#props").lower()
@@ -397,7 +397,7 @@ class TestEngine:
                             "atoms = fcc111('Pt', (2, 2, 2), vacuum=6)\natoms.calc = calc\n"
                             "dyn = VelocityVerlet(atoms, 1.0)\ndyn.attach(lambda: emit(atoms), interval=1)\ndyn.run(3)\n")
         page.wait_for_function("window._advShown", timeout=BOOT_MS)
-        page.wait_for_function("document.getElementById('adv').hidden && !document.getElementById('run').disabled "
+        page.wait_for_function("document.getElementById('adv').hidden && document.getElementById('run')?.disabled === false "
                                "&& document.getElementById('run-text').textContent === 'Done.'", timeout=BOOT_MS)
         assert page.is_hidden("#error")
         assert page.locator("#props tr", has_text="Atoms").inner_text().split()[-1] == "8"      # the Pt slab, not the Cu cell
