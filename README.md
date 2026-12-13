@@ -48,8 +48,8 @@
 Python 3.12 or newer.
 
 ```sh
-pip install ilmlip                        # PyTorch & CPU engine
-pip install "ilmlip[cuda12]"      # fast JAX engine on CUDA
+pip install ilmlip              # PyTorch & CPU engine
+pip install "ilmlip[cuda12]"    # fast JAX engine on CUDA
 ```
 
 Laptop, GPU and cluster: [Get started](https://jhaens.github.io/ilmlip/getstarted.html).
