@@ -1,0 +1,64 @@
+{
+ "guides": [
+  {
+   "title": "Molecular dynamics",
+   "href": "guide-md.html",
+   "blurb": "NVT run with a pretrained model in ASE"
+  },
+  {
+   "title": "Fine-tuning",
+   "href": "guide-finetune.html",
+   "blurb": "plain, LoRA, multihead and WiSE"
+  },
+  {
+   "title": "Training from scratch",
+   "href": "guide-train.html",
+   "blurb": "pack a dataset, train, resume, evaluate"
+  },
+  {
+   "title": "LAMMPS",
+   "href": "guide-lammps.html",
+   "blurb": "large systems and several GPUs"
+  },
+  {
+   "title": "Path-integral MD with i-PI",
+   "href": "guide-ipi.html",
+   "blurb": "all beads in one model call"
+  },
+  {
+   "title": "Hessians and vibrations",
+   "href": "guide-hessian.html",
+   "blurb": "vibrational modes and a barrier"
+  },
+  {
+   "title": "Many structures in one call",
+   "href": "guide-batched.html",
+   "blurb": "batched single points on a GPU"
+  },
+  {
+   "title": "Many MDs on one GPU",
+   "href": "guide-lockstep.html",
+   "blurb": "one model for many small MDs"
+  },
+  {
+   "title": "Many MDs on CPU cores",
+   "href": "guide-cpu.html",
+   "blurb": "one process per core"
+  },
+  {
+   "title": "Millions of atoms",
+   "href": "guide-large.html",
+   "blurb": "chunks on one GPU, LAMMPS on several"
+  },
+  {
+   "title": "Reaction paths with NEB",
+   "href": "guide-neb.html",
+   "blurb": "barriers with ASE NEB and climbing image"
+  },
+  {
+   "title": "Uncertainty with committees",
+   "href": "guide-uncertainty.html",
+   "blurb": "spread of five models flags frames"
+  }
+ ]
+}

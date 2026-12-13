@@ -58,11 +58,11 @@ jobs:
           - name: core
             timeout: 25
             files: >-
-              tests/test_model.py tests/test_products.py tests/test_data.py tests/test_dedup.py tests/test_docs.py tests/test_whitening.py tests/test_bounds.py tests/test_switches.py tests/test_stress_flag.py tests/test_d3.py tests/test_ci_lanes.py
+              tests/test_model.py tests/test_products.py tests/test_data.py tests/test_dedup.py tests/test_docs.py tests/test_docs_build.py tests/test_docs_models.py tests/test_docs_links.py tests/test_whitening.py tests/test_bounds.py tests/test_switches.py tests/test_stress_flag.py tests/test_d3.py tests/test_ci_lanes.py tests/test_doctor.py tests/test_lazy_import.py tests/test_playground_io.py tests/test_playground_nl.py
           - name: cpu-engine-calculator
             timeout: 30
             files: >-
-              tests/test_cpu.py tests/test_calculator.py tests/test_vcut.py
+              tests/test_cpu.py tests/test_calculator.py tests/test_vcut.py tests/test_playground_calc.py
           - name: jax
             timeout: 60
             files: >-
@@ -83,6 +83,7 @@ jobs:
       OMP_NUM_THREADS: 4
       FULL: ${{ needs.mode.outputs.full == 'true' && '--full' || '' }}
       FILES: ${{ matrix.files }}
+      ILMLIP_REQUIRE_MODELS: ${{ matrix.name == 'core' && '1' || '' }}
     steps:
       - uses: actions/checkout@v7
       - name: runner facts
@@ -98,8 +99,62 @@ jobs:
           path: ~/ilmlip-build
           key: ilmlip-build-${{ runner.os }}-${{ runner.arch }}-${{ env.CPUSIG }}-${{ matrix.name }}-${{ hashFiles('ilmlip/csrc/**') }}
       - uses: ./.github/actions/locked-env
+      - name: Fetch the model index
+        if: matrix.name == 'core'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v1.0 -R jhaens/ilmlip-models -p models.json -D _models --clobber
+      - name: Cache the checkpoints of the basic playground models
+        if: matrix.name == 'core'
+        id: ckpt
+        uses: actions/cache@v5
+        with:
+          path: _models
+          key: ckpt-basic-${{ hashFiles('_models/models.json', 'docs/assets/playground/models/manifest.json') }}
+      - name: Download the checkpoints
+        if: matrix.name == 'core' && steps.ckpt.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pats=()
+          for n in $(python3 docs/check_models.py names --basic); do pats+=(-p "$n.pt"); done
+          gh release download v1.0 -R jhaens/ilmlip-models "${pats[@]}" -D _models --clobber
+      - name: Cache the exported basic models
+        if: matrix.name == 'core'
+        id: basic
+        uses: actions/cache@v5
+        with:
+          path: docs/assets/playground/models/*.bin
+          key: basic-${{ hashFiles('_models/models.json', 'docs/assets/playground/models/manifest.json', 'docs/wasm/export_model.py', 'ilmlip/**/*.py') }}
+      - name: Export the basic playground models
+        if: matrix.name == 'core' && steps.basic.outputs.cache-hit != 'true'
+        env:
+          ILMLIP_MODELS: ${{ github.workspace }}/_models
+        run: |
+          python3 docs/check_models.py ckpt _models --basic
+          uv run --no-sync python docs/wasm/export_model.py
+          git diff --exit-code -- docs/assets/playground/models/manifest.json
       - name: tests
+        env:
+          ILMLIP_MODELS: ${{ matrix.name == 'core' && format('{0}/_models', github.workspace) || '' }}
         run: uv run --no-sync pytest -q -p no:cacheprovider -rfEs $FULL $FILES
+
+  gui:
+    needs: mode
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+      - name: install pytest, playwright and Chromium
+        run: |
+          uv venv
+          uv pip install pytest playwright pillow markdown-it-py
+          uv run --no-sync playwright install --with-deps chromium
+      - name: browser tests of the Try it page (demo mode, no WASM engine)
+        run: uv run --no-sync pytest -q -p no:cacheprovider -rfEs --confcutdir=tests/gui tests/gui
 
   lowest:
     needs: mode
@@ -205,7 +260,7 @@ jobs:
 
   gate:
     if: always()
-    needs: [mode, lanes, lowest, newest, arm, package]
+    needs: [mode, lanes, gui, lowest, newest, arm, package]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -218,7 +273,7 @@ jobs:
           import json, sys
           needs = json.load(sys.stdin)
           full = needs["mode"].get("outputs", {}).get("full") == "true"
-          always = ("mode", "lanes", "package") + (("lowest", "arm", "newest") if full else ())
+          always = ("mode", "lanes", "gui", "package") + (("lowest", "arm", "newest") if full else ())
           bad = {k: v["result"] for k, v in needs.items() if v["result"] not in ("success", "skipped")}
           bad.update({k: "skipped" for k in always if needs[k]["result"] == "skipped"})
           sys.exit(f"not green: {bad}" if bad else 0)'

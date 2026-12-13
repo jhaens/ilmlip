@@ -1,0 +1,81 @@
+name: docs preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths: [docs/**, README.md, pyproject.toml, .github/workflows/docs-preview.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      artifact-url: ${{ steps.upload.outputs.artifact-url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv run --no-project --with markdown-it-py python docs/build_site.py --out _site
+      - run: python3 docs/check_links.py _site
+      - id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: docs-preview
+          path: _site
+          retention-days: 7
+          if-no-files-found: error
+      - name: Summary
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          {
+            echo "### Docs preview"
+            echo
+            echo "Download the [docs-preview artifact]($ARTIFACT_URL) (a GitHub login is required), then:"
+            echo
+            echo '```sh'
+            echo "unzip docs-preview.zip -d docs-preview && cd docs-preview"
+            echo "python -m http.server 8000   # open http://localhost:8000"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  comment:
+    needs: build
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Post or update the preview comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          ARTIFACT_URL: ${{ needs.build.outputs.artifact-url }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          {
+            echo "<!-- docs-preview -->"
+            echo "**Docs preview** for ${SHA:0:7} (links checked, artifact kept 7 days)"
+            echo
+            echo "Download the [docs-preview artifact]($ARTIFACT_URL) (a GitHub login is required), then:"
+            echo
+            echo '```sh'
+            echo "unzip docs-preview.zip -d docs-preview && cd docs-preview"
+            echo "python -m http.server 8000   # open http://localhost:8000"
+            echo '```'
+          } > body.md
+          id=$(gh api --paginate "repos/$GH_REPO/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- docs-preview -->"))) | .id' | tail -n 1)
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$GH_REPO/issues/comments/$id" -F body=@body.md
+          else
+            gh api --method POST "repos/$GH_REPO/issues/$PR/comments" -F body=@body.md
+          fi

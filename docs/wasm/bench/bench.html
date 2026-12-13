@@ -1,0 +1,39 @@
+<!doctype html><meta charset=utf-8><title>engine bench</title>
+<script src="/engine/ilmlip_engine_api.js"></script>
+<script>
+const rd = async (u, T) => new T(await (await fetch(u)).arrayBuffer());
+async function load(engDir, file, name) {
+  await new Promise((res, rej) => { const s = document.createElement('script'); s.src = `${engDir}/${file}.js`; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+  return (name === 'createEngineMt' ? createEngineMt : createEngine)({locateFile: (f) => `${engDir}/${f}`});
+}
+// opts: engDir, casesDir, variants [[file, factoryName, threads[]]], models, reps
+window.runBench = async (o) => {
+  const cases = await (await fetch(`${o.casesDir}/cases.json`)).json();
+  const out = [];
+  for (const [file, fac, threads] of o.variants) {
+    const mod = await load(o.engDir, file, fac);
+    for (const model of o.models) {
+      const bytes = await rd(`/models/${model}.bin`, Uint8Array);
+      const eng = await IlmlipEngine.create(bytes, {module: mod});
+      for (const c of cases.filter((c) => c.model === model && (!o.only || c.name.includes(o.only)))) {
+        const g = async (k, T) => rd(`${o.casesDir}/${c.name}.${k}.bin`, T);
+        const inp = {positions: await g('pos', Float64Array), numbers: c.numbers,
+          neighbors: {off: await g('off', BigInt64Array), cj: await g('cj', Int32Array), csh: await g('csh', Float64Array), rev: await g('rev', Int32Array)}};
+        for (const t of threads) {
+          eng.setThreads(t);
+          const reps = c.n > 1000 ? o.reps : o.reps * 5;
+          let r;
+          for (let k = 0; k < 2; k++) r = eng.compute(inp);
+          const ts = [], t0s = eng.timers();
+          for (let k = 0; k < reps; k++) { const t0 = performance.now(); r = eng.compute(inp); ts.push(performance.now() - t0); }
+          ts.sort((a, b) => a - b);
+          const stage = eng.timers().map((x, k) => (x - t0s[k]) / reps * 1000);
+          out.push({file, model, case: c.name, n: c.n, threads: t, min: ts[0], med: ts[ts.length >> 1], energy: r.energy, stage,
+            fsum: r.forces.reduce((a, x) => a + Math.abs(x), 0), vir: Array.from(r.virial)});
+        }
+      }
+    }
+  }
+  return out;
+};
+</script>

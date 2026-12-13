@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from ilmlip import data, evaluate, finetune, pretrained, probe, replay, train
+from ilmlip import data, doctor, evaluate, finetune, pretrained, probe, replay, train
 from ilmlip.calculator import load_calculator
 from ilmlip.jax_md import JaxCalculator
 from ilmlip.verlet import VerletCalculator
@@ -38,6 +38,7 @@ ENTRY = {
     "evaluate": lambda: evaluate.main([]),
     "pretrained": lambda: pretrained.main(),
     "probe": lambda: probe.main([]),
+    "doctor": lambda: doctor.main([]),
     "lammps": lambda: runpy.run_module("ilmlip.lammps", run_name="__main__"),
 }
 

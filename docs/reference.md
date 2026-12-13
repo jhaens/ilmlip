@@ -115,7 +115,7 @@ model = BatchedModel("OAM-S-omat")
 results = model.compute(structures)     # a dict per structure: energy, forces, stress
 ```
 
-Many independent structures in one GPU call ([when it pays](quickstart.html#many-small-systems-in-one-call)).
+Many independent structures in one GPU call ([when it pays](guide-batched.html)).
 
 | argument | description | default |
 |---|---|---|
@@ -139,7 +139,7 @@ for result in imap("OAM-S-omat", task, items):   # task(calc, item), defined at 
 Runs `task(calc, item)` for every item in a process of its own; the calling process holds the model
 and computes the forces of all tasks waiting for them in one call. Results come in the order the
 tasks finish. A failing task ends alone, and its error is raised after the others. Example:
-[many MDs on one GPU](quickstart.html#many-mds-on-one-gpu).
+[many MDs on one GPU](guide-lockstep.html).
 
 | argument | description | default |
 |---|---|---|
@@ -157,7 +157,7 @@ i-PI hands over together (`<batch_size>`) are one model call. Copy the file; do 
 (it would shadow i-PI's package). Use `pbc="False"` so that i-PI hands over unwrapped positions. The
 `<parameters>` are `template` (a structure file in i-PI's atom order), `model` (name or file), and
 optionally `kernels`, `dtype`, `skin`, `charge`, `spin`, `device` and `stress` (`False`: a zero
-virial; needed for models without stresses). `examples/README.md` explains `pimd.xml`.
+virial; needed for models without stresses).
 
 ### ilmlip.pretrained
 
@@ -465,6 +465,14 @@ and whether a supercell or several MDs at once (lockstep or separate processes) 
 | `--max-atoms` | largest supercell tried | `300000` |
 | `--copies` | numbers of MDs at once in the multi test | `2,4,8` |
 | `--json` | also write the results to this file | |
+
+### doctor
+
+```sh
+python -m ilmlip.doctor --json > doctor.json
+```
+
+Prints a short report to paste into a bug report: versions, hardware, the engine `load_calculator` would pick and why, compiler and model folders, `ILMLIP_*` variables, and hints. Nothing is loaded or built, and host names and the home directory are masked. `--json` prints the same data as JSON; `--devices` (default) or `--no-devices` starts JAX to list its devices or skips that.
 
 ### lammps
 

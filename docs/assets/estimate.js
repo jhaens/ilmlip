@@ -60,6 +60,8 @@
     const toN = (v) => round2(N_MIN * (N_MAX / N_MIN) ** (v / 1000));
     let n = N_START, read = T_READ;
     input.value = Math.round(1000 * Math.log(n / N_MIN) / Math.log(N_MAX / N_MIN));
+    const fill = () => input.style.setProperty("--p", `${input.value / 10}%`);
+    fill();
 
     const live = () => SERIES.map((s) => {
       const limit = s.limit ?? data[s.id][data[s.id].length - 1][0];
@@ -116,6 +118,7 @@
     }
 
     input.addEventListener("input", () => {
+      fill();
       n = toN(input.value);
       out.textContent = `${n.toLocaleString("en")} atoms`;
       draw();

@@ -562,7 +562,7 @@ const builder = (() => {
     flat.length = 0;
     tab.fields.forEach((f, i) => {
       if (f.type === "section") {
-        html += `<h3>${f.title}</h3>`;
+        html += `<h2>${f.title}</h2>`;
         return;
       }
       flat.push([i, f]);

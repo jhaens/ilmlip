@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>WebGPU self-test</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
+<style>body{font:14px/1.45 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem}
+select,button{font:inherit;padding:4px 8px}textarea{width:100%;height:24rem;font:12.5px/1.4 ui-monospace,monospace}</style></head>
+<body>
+<h1>WebGPU self-test</h1>
+<p>Runs the readout kernel of the Playground on this machine, checks it against a CPU reference with the weights of a shipped model and times both.
+No data leaves the page.</p>
+<p><select id="model"></select> <button id="go">Run</button> <button id="copy">Copy report</button></p>
+<textarea id="out" readonly></textarea>
+<script src="gpu.js"></script>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const lines = [];
+const say = (s) => { lines.push(s); $('out').value = lines.join('\n'); };
+const med = (a) => a.slice().sort((x, y) => x - y)[a.length >> 1];
+let seed = 12345;
+const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+function relmax(a, b) {
+  let d = 0, s = 0;
+  for (let i = 0; i < a.length; i++) { d = Math.max(d, Math.abs(a[i] - b[i])); s = Math.max(s, Math.abs(b[i])); }
+  return d / (s || 1);
+}
+const fmt = (v, d = 2) => (v === null || v === undefined || !isFinite(v) ? 'n/a' : v.toFixed(d));
+const mx = (a) => { let s = 0; for (let i = 0; i < a.length; i++) s = Math.max(s, Math.abs(a[i])); return s; };
+const maxdiff = (a, b) => { let d = 0; for (let i = 0; i < a.length; i++) d = Math.max(d, Math.abs(a[i] - b[i])); return d; };
+const nonfinite = (a) => { for (let i = 0; i < a.length; i++) if (!isFinite(a[i])) return true; return false; };
+
+// smallest nonzero step of performance.now() over many reads
+function timerStep() {
+  let best = Infinity, last = performance.now(), n = 0;
+  const end = last + 100;
+  while (last < end && n < 5e6) {
+    const t = performance.now(); n++;
+    if (t > last) { best = Math.min(best, t - last); last = t; }
+  }
+  return best;
+}
+// mean wall time per call of an async fn: loops until minMs elapsed (or 300 calls), so a coarse timer still resolves it
+async function timeit(fn, minMs) {
+  let t0 = performance.now(), n = 0;
+  do { await fn(); n++; } while (performance.now() - t0 < minMs && n < 300);
+  return (performance.now() - t0) / n;
+}
+async function repeat(fn, minMs, reps) {
+  const a = [];
+  for (let r = 0; r < reps; r++) a.push(await timeit(fn, minMs));
+  return med(a);
+}
+
+async function main() {
+  lines.length = 0; window.testResult = null;
+  const warn = [];
+  say('ILMlip WebGPU readout self-test, ' + new Date().toISOString());
+  say('user agent: ' + navigator.userAgent);
+
+  say('\n== timer ==');
+  const res = timerStep();
+  const coarse = res >= 1;
+  say(`smallest nonzero performance.now() step: ${res < 1 ? (res * 1000).toFixed(1) + ' us' : res.toFixed(2) + ' ms'}; crossOriginIsolated: ${self.crossOriginIsolated ? 'yes' : 'no'}`);
+  if (coarse) { warn.push('timer is coarse (>= 1 ms)'); say('WARNING: coarse timer (reduced timer precision / fingerprinting protection). Short times are quantised; this test averages over loops of at least ' + Math.max(100, 20 * res) + ' ms, but single-call numbers below 1 ms are not reliable.'); }
+
+  say('\n== adapter ==');
+  const info = await IlmlipGpu.detect();
+  if (!info.ok) { say('NO GPU: ' + info.reason); window.testResult = {ok: false, skipped: info.reason}; return; }
+  say(`info source: ${info.infoSource}`);
+  say(`vendor: ${info.vendor || '(empty)'}`);
+  say(`architecture: ${info.architecture || '(empty)'}`);
+  say(`device: ${info.device || '(empty)'}`);
+  say(`description: ${info.description || '(empty)'}`);
+  say(`isFallbackAdapter: ${info.isFallbackAdapter}`);
+  say(`adapter features: ${info.features.join(', ') || '(none)'}`);
+  say(`adapter limits: maxStorageBufferBindingSize ${info.maxStorageBufferBindingSize}, maxBufferSize ${info.maxBufferSize}, workgroup storage ${info.maxComputeWorkgroupStorageSize}, storage buffers per stage ${info.maxStorageBuffersPerShaderStage}`);
+  if (!info.vendor && !info.description) say('note: the browser reports no adapter details (privacy setting or old API); the adapter cannot be identified, so a software fallback cannot be ruled out.');
+  if (info.software) { warn.push('software/fallback adapter'); say('WARNING: this is a fallback or software adapter. Timings below are MEANINGLESS for speed; only the parity check counts.'); }
+  const hasTs = info.features.includes('timestamp-query');
+  const name = $('model').value;
+  const buf = new Uint8Array(await (await fetch('models/' + name + '.bin')).arrayBuffer());
+  const ro = IlmlipGpu.parseReadout(buf);
+  say(`model ${name}: ${ro.S} species, ${ro.F} features, layers ${ro.layers.map((l) => l.nin + 'x' + l.nout).join(', ')}, output scale ${ro.scale}`);
+  const dev = await info.adapter.requestDevice(hasTs ? {requiredFeatures: ['timestamp-query']} : {});
+  say(`device: features ${hasTs ? 'timestamp-query' : '(none)'}, default limits (maxStorageBufferBindingSize ${dev.limits.maxStorageBufferBindingSize}, maxBufferSize ${dev.limits.maxBufferSize})`);
+  const k = await IlmlipGpu.Readout.create(dev, ro);
+  const mk = (m) => {
+    const x = new Float32Array(m * ro.F), mu = new Int32Array(m);
+    for (let i = 0; i < x.length; i++) x[i] = gauss();
+    for (let i = 0; i < m; i++) mu[i] = Math.floor(rnd() * ro.S);
+    return {x, mu};
+  };
+
+  say('\n== parity (GPU vs plain JS reference; errors are max abs diff / max abs reference) ==');
+  let pass = true, first = null;
+  const parity = [];
+  for (const [sd, m] of [[12345, 37], [1, 1], [2, 200], [3, 513]]) {
+    seed = sd;
+    const a = mk(m);
+    const g = await k.run(a.x, a.mu, m), c = IlmlipGpu.referenceJs(ro, a.x, a.mu, m);
+    const rh = mx(c.hs), rg = mx(c.gx), gg = mx(g.gx);
+    const eh = maxdiff(g.hs, c.hs) / (rh || 1), eg = maxdiff(g.gx, c.gx) / (rg || 1);
+    const why = [];
+    if (nonfinite(g.hs) || nonfinite(g.gx)) why.push('non-finite GPU output');
+    if (rg === 0) why.push('reference gradient is all zero (test is vacuous)');
+    if (rh === 0) why.push('reference head sum is all zero');
+    if (gg === 0 && rg !== 0) why.push('GPU gradient is exactly zero but the reference is not');
+    if (!(eh < 1e-4 && eg < 1e-4)) why.push('error above 1e-4');
+    const ok = why.length === 0;
+    pass = pass && ok;
+    say(`  seed ${sd}, ${m} atoms: max|ref head| ${rh.toExponential(2)}, max|ref grad| ${rg.toExponential(2)}, max|GPU grad| ${gg.toExponential(2)}, head err ${eh.toExponential(2)}, grad err ${eg.toExponential(2)} -> ${ok ? 'PASS' : 'FAIL: ' + why.join('; ')}`);
+    parity.push({seed: sd, m, head: eh, grad: eg, refGrad: rg, gpuGrad: gg, ok});
+    if (!first) { first = {a, g, m}; }
+  }
+  window.parity = {x: Array.from(first.a.x), mu: Array.from(first.a.mu), hs: Array.from(first.g.hs), gx: Array.from(first.g.gx), m: first.m};
+  if (!pass) warn.push('parity FAILED');
+
+  say('\n== timing ==');
+  const K = info.software ? 3 : 20, reps = info.software || coarse ? 3 : 5, minMs = Math.max(100, 20 * res);
+  const mem = Math.min(dev.limits.maxStorageBufferBindingSize, dev.limits.maxBufferSize);
+  const wide = Math.max(ro.F, ...ro.layers.map((l) => Math.max(l.nin, l.nout)));
+  const cap = Math.floor(mem / (4 * wide));
+  say(`each number is the median of ${reps} repeats (each averaged over >= ${minMs} ms of calls) after a warm-up; K = ${K}; largest batch allowed by buffer limits: ${cap} atoms`);
+  say('  (a) empty submit + mapAsync of a 16-byte buffer: pure latency floor');
+  say(`  (b) kernels x${K} back to back, one read-back, divided by ${K}: dispatch + compute per call`);
+  say('  (c) one full call: upload, kernels, read-back (what one MD step pays)');
+  say(hasTs ? '  (d) GPU timestamp queries around the kernels: true GPU kernel time' : '  (d) skipped: adapter has no timestamp-query feature');
+  say('  CPU: plain JS f32 reference (not the wasm engine), batches up to 512 only');
+  const tiny = dev.createBuffer({size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
+  const emptyOk = async () => { dev.queue.submit([]); await tiny.mapAsync(GPUMapMode.READ); tiny.unmap(); };
+  await emptyOk();
+  const lat = await repeat(emptyOk, minMs, reps);
+  say(`  latency floor (a): ${fmt(lat)} ms`);
+  const rows = [];
+  say('  atoms |  (a) floor |  (b) per call | (b) us/atom |  (c) full call |  (d) GPU kernel |  CPU JS');
+  for (const m of [64, 512, 4096, 16384]) {
+    if (m > cap) { say(`  ${String(m).padStart(5)} | skipped: above buffer limit`); continue; }
+    const b = mk(m);
+    k.upload(b.x, b.mu, m);
+    await k.runK(m, 1);
+    const tb = (await repeat(() => k.runK(m, K), minMs, reps)) / K;
+    const tc = await repeat(() => k.run(b.x, b.mu, m), minMs, reps);
+    let td = null;
+    if (hasTs) {
+      try { await k.gpuTime(m); const a = []; for (let r = 0; r < reps * 2; r++) a.push(await k.gpuTime(m)); td = med(a); } catch (e) { say('  timestamp query failed: ' + (e.message || e)); }
+    }
+    let tj = null;
+    if (m <= 512) { IlmlipGpu.referenceJs(ro, b.x, b.mu, m); const f = async () => IlmlipGpu.referenceJs(ro, b.x, b.mu, m); tj = await repeat(f, minMs, 3); }
+    rows.push({m, lat_ms: lat, kernels_ms: tb, gpu_ms: tc, ts_ms: td, cpu_ms: tj});
+    say(`  ${String(m).padStart(5)} | ${fmt(lat).padStart(7)} ms | ${fmt(tb, 3).padStart(10)} ms | ${fmt(tb * 1000 / m, 2).padStart(11)} | ${fmt(tc).padStart(11)} ms | ${td === null ? '        n/a' : fmt(td, 3).padStart(10) + ' ms'} | ${tj === null ? 'not run' : fmt(tj) + ' ms'}`);
+  }
+  tiny.destroy();
+  say('\n== wasm engine ==');
+  say('skipped: the engine API only exposes a full model call (positions + neighbour lists), not the readout on given features, so a like-for-like timing needs an engine change. The CPU column above is plain JS.');
+
+  say('\n== interpretation ==');
+  const big = rows[rows.length - 1], small = rows[0];
+  let txt = '';
+  if (info.software) txt += 'This is a software/fallback adapter, so none of the timings say anything about a real GPU; only parity is meaningful. ';
+  if (!pass) txt += 'Parity FAILED, do not trust the GPU path on this machine. ';
+  txt += `Read-back latency floor ${fmt(lat)} ms, so a step that reads the result back every time is limited to about ${fmt(1000 / lat, 0)} steps/s on this machine, however small the system. `;
+  const flat = rows.length > 1 && Math.max(...rows.map((r) => r.gpu_ms)) < 1.3 * Math.min(...rows.map((r) => r.gpu_ms));
+  if (flat) txt += `The full-call time is flat (${fmt(Math.min(...rows.map((r) => r.gpu_ms)))} to ${fmt(Math.max(...rows.map((r) => r.gpu_ms)))} ms) across ${rows[0].m} to ${big.m} atoms: it is latency-bound, not compute-bound. `;
+  txt += `Dispatch plus compute is ${fmt(big.kernels_ms * 1000 / big.m, 2)} us/atom at ${big.m} atoms (${fmt(small.kernels_ms, 3)} ms per call at ${small.m} atoms)`;
+  if (big.ts_ms !== null) txt += `; the GPU itself needs ${fmt(big.ts_ms, 3)} ms there (${fmt(big.ts_ms * 1000 / big.m, 2)} us/atom)`;
+  txt += '. ';
+  const c5 = rows.find((r) => r.cpu_ms !== null && r.m === 512);
+  if (c5) txt += `Plain JS on the CPU needs ${fmt(c5.cpu_ms * 1000 / 512, 1)} us/atom, against ${fmt(c5.gpu_ms * 1000 / 512, 1)} us/atom for a full GPU call at 512 atoms. `;
+  if (coarse) txt += 'The timer is coarse, so the sub-millisecond numbers are averages and only approximate. ';
+  say(txt);
+  say('warnings: ' + (warn.length ? warn.join('; ') : 'none'));
+  window.testResult = {ok: pass, adapter: info.name, software: info.software, timerStepMs: res, parity: {head: parity[0].head, grad: parity[0].grad, cases: parity}, rows, warnings: warn};
+}
+(async () => {
+  try {
+    const mf = await (await fetch('models/manifest.json')).json();
+    $('model').innerHTML = mf.models.map((m) => `<option>${m.name}</option>`).join('');
+    $('model').value = mf.models.some((m) => m.name === 'OAM-XS-omat') ? 'OAM-XS-omat' : mf.models[0].name;
+  } catch (e) { $('model').innerHTML = '<option>OAM-XS-omat</option>'; }
+  $('go').onclick = () => main().catch((e) => { say('ERROR: ' + (e && e.message || e)); window.testResult = {ok: false, error: String(e)}; });
+  $('copy').onclick = () => navigator.clipboard.writeText($('out').value);
+  if (location.hash === '#auto') $('go').click();
+})();
+</script></body></html>

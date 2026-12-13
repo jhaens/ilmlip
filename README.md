@@ -10,24 +10,27 @@
 </p>
 
 <p align="center">
-  <a href="https://jhaens.github.io/ilmlip/builder.html">Command builder</a> ·
-  <a href="https://jhaens.github.io/ilmlip/quickstart.html">Quick start</a> ·
-  <a href="https://jhaens.github.io/ilmlip/models.html">Models</a> ·
-  <a href="https://jhaens.github.io/ilmlip/reference.html">API and CLI</a>
+  <a href="https://jhaens.github.io/ilmlip/playground.html"><img src="https://jhaens.github.io/ilmlip/assets/badge-try.svg" alt="Try it in your browser" height="34"></a>
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://jhaens.github.io/ilmlip/assets/speed-gpu-dark.svg">
-    <img src="https://jhaens.github.io/ilmlip/assets/speed-gpu-light.svg" alt="MD speed against system size on one NVIDIA B200" width="400">
-  </picture>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://jhaens.github.io/ilmlip/assets/speed-cpu-dark.svg">
-    <img src="https://jhaens.github.io/ilmlip/assets/speed-cpu-light.svg" alt="MD speed against system size on a laptop, 2 cores" width="400">
-  </picture>
+  <a href="https://jhaens.github.io/ilmlip/getstarted.html">Get started</a> ·
+  <a href="https://jhaens.github.io/ilmlip/models.html">Models</a> ·
+  <a href="https://jhaens.github.io/ilmlip/guides.html">Guides</a> ·
+  <a href="https://jhaens.github.io/ilmlip/performance.html">Performance</a> ·
+  <a href="https://jhaens.github.io/ilmlip/builder.html">Command builder</a> ·
+  <a href="https://jhaens.github.io/ilmlip/reference.html">API and CLI</a>
 </p>
 
-<p align="center"><sub>Molecular dynamics of fcc Cu through ASE. GPU: the lines end where the B200's 183 GB run out; DPA-4.1C and DPA-4.1 are the Air-OAM models. CPU: two performance cores of an Intel Core Ultra 5 125U.</sub></p>
+<table align="center" width="812">
+<tr>
+<td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://jhaens.github.io/ilmlip/assets/speed-gpu-dark.svg"><img src="https://jhaens.github.io/ilmlip/assets/speed-gpu-light.svg" alt="MD speed against system size on one NVIDIA B200" width="380"></picture></td>
+<td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://jhaens.github.io/ilmlip/assets/speed-cpu-dark.svg"><img src="https://jhaens.github.io/ilmlip/assets/speed-cpu-light.svg" alt="MD speed against system size on a laptop, 2 cores" width="380"></picture></td>
+</tr>
+<tr>
+<td colspan="2" align="center"><sub>Molecular dynamics of fcc Cu through ASE. GPU: the lines end where the B200's 183 GB run out; DPA-4.1C and DPA-4.1 are the Air-OAM models. CPU: two performance cores of an Intel Core Ultra 5 125U.</sub></td>
+</tr>
+</table>
 
 ## Features
 
@@ -35,23 +38,31 @@
 - **Molecular dynamics** in ASE (JAX on a GPU, a C++ engine on a CPU) and in LAMMPS.
 - **Fine-tuning**: all weights, LoRA, multi-head with replay, weight averages (WiSE).
 - **Training** from scratch on one GPU.
+- `OAM-S-mpa`, with only 300k parameters, is the best model on Matbench Discovery at its size (F1 0.793).
 
 ## Install
 
+Python 3.12 or newer.
+
 ```sh
-pip install ilmlip                # model, training, fine-tuning (PyTorch)
-pip install "ilmlip[cuda12]"  # molecular dynamics on the GPU (JAX with the matching CUDA 12 plugin)
+pip install ilmlip              # CPU: MD (C++ engine, needs g++ on Linux), fine-tuning
+pip install "ilmlip[cuda12]"    # NVIDIA GPU: MD with JAX and the CUDA 12 plugin
 ```
 
-## Molecular dynamics
+Laptop, GPU and cluster: [Get started](https://jhaens.github.io/ilmlip/getstarted.html).
+
+## Use a model
 
 ```python
-from ase.io import read
+from ase.build import bulk
 from ilmlip import load_calculator
 
-atoms = read("structure.xyz")
-atoms.calc = load_calculator("OAM-S-omat")
+atoms = bulk("Cu", cubic=True).repeat(2)
+atoms.calc = load_calculator("OAM-S-omat")      # first call downloads the model
+print(atoms.get_potential_energy(), atoms.get_forces().shape)
 ```
+
+The calculator works with any ASE integrator or optimiser. The [guides](https://jhaens.github.io/ilmlip/guides.html) cover MD, fine-tuning, training, LAMMPS and more.
 
 ## Fine-tuning
 

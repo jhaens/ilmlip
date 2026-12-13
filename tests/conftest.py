@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,14 @@ try:
     KERNELS.append("fused-reference")
 except (ImportError, OSError):     # OSError: no libcuda on a CPU runner
     pass
+
+
+def need_files(*paths):
+    """Skip when exported playground files are absent; CI sets ILMLIP_REQUIRE_MODELS=1 to fail instead."""
+    missing = [str(p) for p in paths if not Path(p).is_file()]
+    if missing:
+        msg = f"missing {missing[0]} (+{len(missing) - 1} more); export: ILMLIP_MODELS=<ckpt dir> python docs/wasm/export_model.py"
+        pytest.fail(msg) if os.environ.get("ILMLIP_REQUIRE_MODELS") else pytest.skip(msg)
 
 
 def pytest_addoption(parser):

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="196" height="34" viewBox="0 0 196 34" role="img" aria-label="Try it in your browser">
+  <rect width="196" height="34" rx="17" fill="#7b6ef0"/>
+  <polygon points="19,10 19,24 31,17" fill="#fff"/>
+  <text x="42" y="22" fill="#fff" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="600">Try it in your browser</text>
+</svg>

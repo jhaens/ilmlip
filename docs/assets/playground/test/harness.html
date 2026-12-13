@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Playground worker harness</title>
+<script>
+// Test harness: boots ../worker.js, offers call(type, payload) and the collected messages.
+const worker = new Worker('../worker.js');
+const log = {frames: 0, series: {}, logs: [], status: [], lastFrame: null};
+let nextId = 1;
+const pending = new Map();
+worker.onmessage = (ev) => {
+  const m = ev.data;
+  if (m.type === 'result') { const p = pending.get(m.id); pending.delete(m.id); p && p(m); }
+  else if (m.type === 'frame') { log.frames++; log.lastFrame = m.frame; }
+  else if (m.type === 'series') { const s = log.series[m.name] || (log.series[m.name] = {x: [], y: []}); if (m.replace) { s.x = []; s.y = []; } s.x.push(...m.x); s.y.push(...m.y); }
+  else if (m.type === 'log') log.logs.push(m.text);
+  else if (m.type === 'status') log.status.push([performance.now(), m.stage, m.text]);
+};
+worker.onerror = (e) => log.logs.push('WORKER ERROR ' + e.message);
+function call(type, payload, transfer) {
+  const id = nextId++;
+  return new Promise((r) => { pending.set(id, r); worker.postMessage({id, type, ...payload}, transfer || []); });
+}
+function reset() { log.frames = 0; log.series = {}; log.logs = []; }
+</script>
