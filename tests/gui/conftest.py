@@ -83,7 +83,7 @@ class App:
 
     def wait(self):
         # Run enables once the structure is loaded and the model is set
-        self.page.wait_for_function("!document.getElementById('run').disabled", timeout=BOOT_MS)
+        self.page.wait_for_function("document.getElementById('run')?.disabled === false", timeout=BOOT_MS)
         return self.page
 
     def close(self):
