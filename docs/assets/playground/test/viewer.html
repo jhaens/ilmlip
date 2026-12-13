@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>viewer test</title>
+<style>:root{color-scheme:light dark;--panel:#fff;--text:#1d2129;--line:#d8dbe2}
+@media (prefers-color-scheme:dark){:root{--panel:#14161c;--text:#e6e8ee;--line:#2c313c}}
+body{margin:0;font:14px system-ui;background:var(--panel);color:var(--text)}#v{height:min(70vh,560px);margin:8px}</style></head>
+<body><div id="v"></div>
+<script type="module">
+import { createViewer } from '../viewer.js';
+const q = new URLSearchParams(location.search);
+const v = createViewer(document.getElementById('v'), { controls: q.get('controls') === 'full' ? true : 'mini', dark: undefined });
+window.v = v; window.errors = [];
+addEventListener('error', e => errors.push(String(e.message)));
+addEventListener('unhandledrejection', e => errors.push(String(e.reason)));
+const cell = L => Float64Array.from([L, 0, 0, 0, L, 0, 0, 0, L]);
+window.cu = (rep = 3) => {
+  const a = 3.615, pos = [], num = [];
+  for (let i = 0; i < rep; i++) for (let j = 0; j < rep; j++) for (let k = 0; k < rep; k++)
+    for (const [x, y, z] of [[0, 0, 0], [.5, .5, 0], [.5, 0, .5], [0, .5, .5]]) { pos.push((i + x) * a, (j + y) * a, (k + z) * a); num.push(29); }
+  return { numbers: Int32Array.from(num), positions: Float64Array.from(pos), cell: cell(rep * a), pbc: [true, true, true] };
+};
+window.water = (n = 4) => { // n^3 molecules on a grid, fixed orientations
+  const pos = [], num = [], a = 3.1, h = 0.9572, th = 104.5 * Math.PI / 360;
+  for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) for (let k = 0; k < n; k++) {
+    const o = [i * a + .3, j * a + .2, k * a + .1], r = (i * 7 + j * 3 + k) % 6 * 1.05;
+    pos.push(...o); num.push(8);
+    for (const s of [-1, 1]) { const x = s * h * Math.sin(th), y = h * Math.cos(th); pos.push(o[0] + x * Math.cos(r) - y * Math.sin(r), o[1] + x * Math.sin(r) + y * Math.cos(r), o[2]); num.push(1); }
+  }
+  return { numbers: Int32Array.from(num), positions: Float64Array.from(pos), cell: cell(n * a), pbc: [true, true, true] };
+};
+window.synth = (t, n = 64) => {
+  const g = Math.round(Math.cbrt(n)) || 4, a = 2.55, pos = new Float64Array(3 * n), f = new Float64Array(3 * n), num = new Int32Array(n).fill(29);
+  for (let i = 0; i < n; i++) {
+    const x = i % g, y = Math.floor(i / g) % g, z = Math.floor(i / g / g);
+    pos[3 * i] = x * a + 0.15 * Math.sin(0.3 * t + i); pos[3 * i + 1] = y * a + 0.15 * Math.cos(0.2 * t + i); pos[3 * i + 2] = z * a + 0.1 * Math.sin(0.1 * t + 2 * i);
+    f[3 * i] = Math.sin(t + i) * .8; f[3 * i + 1] = Math.cos(t + i) * .8; f[3 * i + 2] = 0.2;
+  }
+  return { numbers: num, positions: pos, cell: cell(g * a), pbc: [true, true, true], energy: -3 * n + Math.sin(t), forces: f, props: { step: t } };
+};
+window.big = (n = 5000) => cu(Math.round(Math.cbrt(n / 4)));
+</script></body></html>

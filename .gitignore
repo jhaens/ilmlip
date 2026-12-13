@@ -1,0 +1,33 @@
+docs/assets/playground/engine/ilmlip_engine.js
+docs/assets/playground/engine/ilmlip_engine.wasm
+__pycache__/
+*.pyc
+docs/assets/playground/advanced/
+docs/assets/playground/engine/ilmlip_engine_mt.js
+docs/assets/playground/engine/ilmlip_engine_mt.wasm
+docs/assets/playground/engine/ilmlip_engine_rs.js
+docs/assets/playground/engine/ilmlip_engine_rs.wasm
+docs/assets/playground/engine/ilmlip_engine_mt_rs.js
+docs/assets/playground/engine/ilmlip_engine_mt_rs.wasm
+
+# internal notes for the Try-it page
+docs/assets/playground/VIEWER.md
+docs/wasm/*.md
+
+# build outputs and caches
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.venv/
+.DS_Store
+.vscode/
+.idea/
+*.swp
+docs/assets/playground/engine/ilmlip_nl.js
+docs/assets/playground/engine/ilmlip_nl.wasm
+_models/
+_site/
+
+# basic playground models, exported from the release checkpoints (docs/wasm/export_model.py)
+docs/assets/playground/models/*.bin

@@ -442,3 +442,14 @@ def test_build_lock_wait_times_out(tmp_path, monkeypatch):
         fcntl.flock(held, fcntl.LOCK_EX)
         with pytest.raises(RuntimeError, match=r"\.lock"):
             library()
+
+
+def test_first_build_creates_the_engine_at_engine_path(tmp_path, monkeypatch):
+    from ilmlip.cpu import engine_path
+    monkeypatch.setenv("CXX", str(_fake_compiler(tmp_path, 'for a; do last=$a; done\necho built > "$last"\n')))
+    monkeypatch.setenv("ILMLIP_BUILD", str(tmp_path / "build"))
+    so = library()
+    assert so == engine_path()[3] and so.parent == tmp_path / "build"
+    assert so.name.startswith("cpu_engine_") and so.read_text() == "built\n"
+    assert sorted(p.name for p in so.parent.iterdir()) == [".lock", so.name]
+    assert library() == so

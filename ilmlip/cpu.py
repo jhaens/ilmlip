@@ -63,8 +63,8 @@ def _compiler():
     if not cxx:
         raise RuntimeError("the CPU engine needs a C++ compiler (g++ >= 8); set CXX")
     try:
-        out = subprocess.run([cxx, "--version"], capture_output=True, text=True)
-    except OSError as exc:
+        out = subprocess.run([cxx, "--version"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"the C++ compiler {cxx!r} does not run ({exc}); set CXX to its path") from None
     return cxx, (out.stdout.splitlines() or ["?"])[0]
 
@@ -121,15 +121,20 @@ def _acquire(lock, timeout, path):
             time.sleep(min(0.1, timeout / 10))
 
 
-def library():
-    """Path of the engine built for this CPU (built on first use, one process at a time)."""
+def engine_path():
+    """Where the engine for this CPU and compiler is (or will be built): (cxx, flags, version, path)."""
     cxx, version = _compiler()
     flags = _flags(cxx, version)
     key = hashlib.sha256(b"\0".join([SRC.read_bytes(), version.encode(), " ".join(flags).encode(),
                                      _cpu_fingerprint().encode()])).hexdigest()[:16]
-    d = build_dir()
+    return cxx, flags, version, build_dir() / f"cpu_engine_{key}.so"
+
+
+def library():
+    """Path of the engine built for this CPU (built on first use, one process at a time)."""
+    cxx, flags, _, so = engine_path()
+    d = so.parent
     d.mkdir(parents=True, exist_ok=True)
-    so = d / f"cpu_engine_{key}.so"
     if so.exists():
         return so
     timeout = _build_timeout()
@@ -140,7 +145,7 @@ def library():
             pass
         if so.exists():
             return so
-        tmp = d / f".cpu_engine_{key}.{platform.node()}.{os.getpid()}.so"
+        tmp = d / f".{so.stem}.{platform.node()}.{os.getpid()}.so"
         cmd = [cxx, *flags, str(SRC), "-o", str(tmp)]
         try:
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -381,13 +386,19 @@ def close_pairs(pos, off, cj, csh, margin):
     return rows[idx], idx
 
 
+def engine_arrays(model, charge=None, spin=None):
+    """(folded module, ints, floats): what vv_create_* takes for an ILMlip module."""
+    m = fold_charge_spin(model, charge, spin)
+    return (m, *pack(m))
+
+
 class CpuModel:
     """A checkpoint (or ILMlip module) in the engine, float32 or float64."""
 
     def __init__(self, model, dtype="float32", charge=None, spin=None):
         if isinstance(model, (str, Path)):
             model, _ = load_torch(model, "cpu")
-        m = fold_charge_spin(model, charge, spin)
+        m, ints, floats = engine_arrays(model, charge, spin)
         self.species, self.rcut, self.n_layers = list(m.species), float(m.rcut), int(m.n_layers)
         self.pair_rcut = vcut.table(m)
         self.charge_spin_state = getattr(m, "folded_charge_spin", None)
@@ -396,7 +407,6 @@ class CpuModel:
         if self.dtype not in (np.float32, np.float64):
             raise ValueError(f"dtype float32 or float64, not {dtype}")
         self._t = "f32" if self.dtype == np.float32 else "f64"
-        ints, floats = pack(m)
         self._lib = _lib()
         self._err = ctypes.create_string_buffer(4096)
         with _CREATE_LOCK:

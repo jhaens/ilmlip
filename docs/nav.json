@@ -1,0 +1,12 @@
+{
+  "pages": [
+    {"title": "Get started", "href": "getstarted.html", "md": "getstarted.md"},
+    {"title": "Models", "href": "models.html", "md": "models.md"},
+    {"title": "Guides", "href": "guides.html", "md": "guides.md"},
+    {"title": "Performance", "href": "performance.html", "md": "performance.md"},
+    {"title": "Try it", "href": "playground.html"},
+    {"title": "Reference", "href": "reference.html", "md": "reference.md"},
+    {"title": "Builder", "href": "builder.html"},
+    {"title": "GitHub", "href": "@repo"}
+  ]
+}

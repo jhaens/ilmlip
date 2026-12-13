@@ -3,7 +3,7 @@ name: docs
 on:
   push:
     branches: [main]
-    paths: [README.md, docs/**, .github/workflows/pages.yml]
+    paths: [README.md, pyproject.toml, docs/**, ilmlip/**, .github/workflows/pages.yml]
   workflow_dispatch:
 
 permissions:
@@ -11,16 +11,72 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - run: |
-          mkdir _site
-          cp -r docs/. README.md _site/
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Build the WebAssembly engine
+        run: |
+          git clone --depth 1 --branch 7.0.4 https://github.com/emscripten-core/emsdk "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install 7.0.4
+          "$RUNNER_TEMP/emsdk/emsdk" activate 7.0.4
+          bash docs/wasm/build.sh "$RUNNER_TEMP/emsdk"
+      - name: Fetch the model index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v1.0 -R jhaens/ilmlip-models -p models.json -D _models --clobber
+      - name: Cache the checkpoints
+        id: ckpt
+        uses: actions/cache@v5
+        with:
+          path: _models
+          key: ckpt-${{ hashFiles('_models/models.json', 'docs/assets/playground/models/manifest.json') }}
+      - name: Download the checkpoints
+        if: steps.ckpt.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pats=()
+          for n in $(python3 docs/check_models.py names); do pats+=(-p "$n.pt"); done
+          gh release download v1.0 -R jhaens/ilmlip-models "${pats[@]}" -D _models --clobber
+      - run: python3 docs/check_models.py ckpt _models
+      - name: Cache the exported models
+        id: adv
+        uses: actions/cache@v5
+        with:
+          path: |
+            docs/assets/playground/advanced
+            docs/assets/playground/models/*.bin
+          key: playground-${{ hashFiles('_models/models.json', 'docs/assets/playground/models/manifest.json', 'docs/wasm/export_*.py', 'ilmlip/**/*.py') }}
+      - name: Export the playground models
+        if: steps.adv.outputs.cache-hit != 'true'
+        env:
+          ILMLIP_MODELS: ${{ github.workspace }}/_models
+        run: |
+          uv venv "$RUNNER_TEMP/export"
+          uv pip install -p "$RUNNER_TEMP/export" --index-url https://download.pytorch.org/whl/cpu \
+            --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match torch numpy ase
+          py="$RUNNER_TEMP/export/bin/python"
+          "$py" docs/wasm/export_model.py
+          mapfile -t names < <(python3 docs/check_models.py names)
+          "$py" docs/wasm/export_advanced.py --ckpt _models "${names[@]}"
+          "$py" docs/wasm/export_advanced.py --ckpt _models --variants "${names[@]}"
+          git diff --exit-code -- docs/assets/playground/models/manifest.json
+      - run: python3 docs/check_models.py files docs/assets/playground/advanced
+      - run: python3 docs/check_models.py basic docs/assets/playground/models
+      - run: uv run --no-project --with markdown-it-py python docs/build_site.py --out _site
+      - run: python3 docs/check_links.py _site
+      - run: python3 docs/check_models.py files _site/assets/playground/advanced
+      - run: python3 docs/check_models.py basic _site/assets/playground/models
+      - name: Site stays under the 1 GB Pages limit
+        run: |
+          du -sh _site
+          test "$(du -sm _site | cut -f1)" -lt 900
       - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
@@ -28,6 +84,7 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       actions: read
       pages: write

@@ -14,6 +14,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -64,6 +65,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: [build, smoke]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: testpypi
       url: https://test.pypi.org/project/ilmlip/
@@ -83,6 +85,7 @@ jobs:
     if: github.event_name == 'release'
     needs: [build, smoke]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: pypi
       url: https://pypi.org/project/ilmlip/
@@ -99,6 +102,7 @@ jobs:
     if: github.event_name == 'release'
     needs: pypi
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

@@ -24,6 +24,7 @@
 // Built by ilmlip/cpu.py with g++ -O3 -march=native -fopenmp (GCC >= 8).
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -392,8 +393,16 @@ inline void repulsion(double r, double zi, double zj, double rmax, double* e, do
 
 template <typename T> struct Engine {
   static constexpr int W = Simd<T>::W;
-  static constexpr int MR = 6;                     // GEMM register block: 6 rows x 2 vectors
+#ifdef __wasm__
+#ifndef WMR
+#define WMR 6
+#endif
+  static constexpr int MR = WMR;                   // GEMM register block: MR rows x NR columns; WebAssembly has
+  static constexpr int NR = W;                     // 16 vector registers: 12 accumulators + 2 more fit
+#else
+  static constexpr int MR = 6;
   static constexpr int NR = 2 * W;
+#endif
   using V = vec<T>;
 
   struct Term {                                    // P[o] += cg P[a] P[b]
@@ -1835,6 +1844,17 @@ template <typename T> struct Engine {
     }
   }
   static inline void kernel(int kc, const T* __restrict A, int lda, const T* __restrict B, T* __restrict Cm, int ldc) {
+#ifdef __wasm__
+    V c[MR] = {};
+    const T* a[MR];
+    for (int r = 0; r < MR; ++r) a[r] = A + size_t(r) * lda;
+    for (int k = 0; k < kc; ++k) {
+      const V b = ld(B);
+      B += NR;
+      for (int r = 0; r < MR; ++r) c[r] += a[r][k] * b;
+    }
+    for (int r = 0; r < MR; ++r) st(Cm + size_t(r) * ldc, c[r]);
+#else
     V c00{}, c01{}, c10{}, c11{}, c20{}, c21{}, c30{}, c31{}, c40{}, c41{}, c50{}, c51{};
     const T *a0 = A, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda, *a4 = a3 + lda, *a5 = a4 + lda;
     for (int k = 0; k < kc; ++k) {
@@ -1855,6 +1875,7 @@ template <typename T> struct Engine {
     st(c, c30); st(c + W, c31); c += ldc;
     st(c, c40); st(c + W, c41); c += ldc;
     st(c, c50); st(c + W, c51);
+#endif
   }
 
   // site energies of rows 0..m-1 of x (block of Mp rows, species mu[]), and gx = dE/dx
@@ -2191,8 +2212,13 @@ template <typename T> struct Engine {
     finish_bonds(w, in, k, blk, nbs, nbond, bonds);
   }
 
+  // mode 0: everything. Split for an external readout: mode 1 stops after the features (xio, float [n][F]),
+  // mode 2 resumes from the state mode 1 left with the readout's head sums hs_in[n] and scale * dE/dx gx_in[n][F]
+  // (the same input and thread count). The last layer's forward is run again in mode 2.
   int compute(const Input& in, double* energy, double* e_atoms, double* forces, double* virial, int64_t* nbonds,
-              int nthreads) {
+              int nthreads, int mode = 0, float* xio = nullptr, const float* hs_in = nullptr,
+              const float* gx_in = nullptr) {
+    const bool resume = mode == 2;
     const int n = in.n;
     const int64_t n_cand = in.off[n];
     if (nthreads <= 0) {
@@ -2207,11 +2233,13 @@ template <typename T> struct Engine {
     // (above 48 rows at least eight each, for the dynamic schedule)
     MB = int(std::min<int64_t>(mb_max, round_up((n + nthreads - 1) / nthreads, MR)));
     MB = std::max({std::min<int>(MB, 48), std::min<int>(MB, int(round_up(n / (8 * nthreads), MR))), MR});
-    prepare(n, n_cand, nthreads);
-    build_pairs(in);
-    int maxdeg = 0;
-    for (int i = 0; i < n; ++i) maxdeg = std::max<int>(maxdeg, int(in.off[i + 1] - in.off[i]));
-    for (int t = 0; t < nthreads; ++t) prepare_work(work[t], maxdeg);
+    if (!resume) {
+      prepare(n, n_cand, nthreads);
+      build_pairs(in);
+      int maxdeg = 0;
+      for (int i = 0; i < n; ++i) maxdeg = std::max<int>(maxdeg, int(in.off[i + 1] - in.off[i]));
+      for (int t = 0; t < nthreads; ++t) prepare_work(work[t], maxdeg);
+    }
     const double rc2 = rcut * rcut;
     const int nblocks = (n + MB - 1) / MB;
     const int chunk = std::max(1, std::min(32, n / (4 * nthreads)));    // atoms per piece of the schedule
@@ -2222,55 +2250,58 @@ template <typename T> struct Engine {
 #ifdef _OPENMP
       return omp_get_wtime();
 #else
-      return 0.0;
+      return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 #endif
     };
     clk[0] = now();
-    // FILTER: the candidates inside rcut, ZBL (nothing here can throw)
+    if (resume) clk[1] = clk[2] = clk[0];
+    else {
+      // FILTER: the candidates inside rcut, ZBL (nothing here can throw)
 #pragma omp parallel for num_threads(nthreads) schedule(static)
-    for (int i = 0; i < n; ++i) {
-      const int64_t o0 = in.off[i], o1 = in.off[i + 1];
-      int32_t* bonds = act.data() + o0;
-      int nbond = 0;
-      double ez = 0.0;
-      for (int64_t c = o0; c < o1; ++c) {
-        const int j = in.cj[c];
-        const double* sh = in.csh + 3 * c;
-        const double vx = in.pos[3 * j] - in.pos[3 * i] + sh[0];
-        const double vy = in.pos[3 * j + 1] - in.pos[3 * i + 1] + sh[1];
-        const double vz = in.pos[3 * j + 2] - in.pos[3 * i + 2] + sh[2];
-        const double r2 = vx * vx + vy * vy + vz * vz;
-        if (!(r2 < rc2)) continue;
-        if (!vc_rc2.empty() && !(r2 < vc_rc2[size_t(in.mu[i]) * S + in.mu[j]])) continue;
-        bonds[nbond++] = int32_t(c);
-        T* dv = dvec.data() + 3 * c;
-        dv[0] = dv[1] = dv[2] = T(0);
-        if (zbl) {
-          const int mi = in.mu[i], mj = in.mu[j];
-          const double rmax = std::min(zbl_factor * (zbl_rcov[mi] + zbl_rcov[mj]), rcut);
-          const double r = std::max(std::sqrt(r2), 1e-8);
-          if (r < rmax) {
-            double e, de;
-            repulsion(r, zbl_z[mi], zbl_z[mj], rmax, &e, &de);
-            ez += 0.5 * e;
-            dv[0] = T(0.5 * de * vx / r);
-            dv[1] = T(0.5 * de * vy / r);
-            dv[2] = T(0.5 * de * vz / r);
+      for (int i = 0; i < n; ++i) {
+        const int64_t o0 = in.off[i], o1 = in.off[i + 1];
+        int32_t* bonds = act.data() + o0;
+        int nbond = 0;
+        double ez = 0.0;
+        for (int64_t c = o0; c < o1; ++c) {
+          const int j = in.cj[c];
+          const double* sh = in.csh + 3 * c;
+          const double vx = in.pos[3 * j] - in.pos[3 * i] + sh[0];
+          const double vy = in.pos[3 * j + 1] - in.pos[3 * i + 1] + sh[1];
+          const double vz = in.pos[3 * j + 2] - in.pos[3 * i + 2] + sh[2];
+          const double r2 = vx * vx + vy * vy + vz * vz;
+          if (!(r2 < rc2)) continue;
+          if (!vc_rc2.empty() && !(r2 < vc_rc2[size_t(in.mu[i]) * S + in.mu[j]])) continue;
+          bonds[nbond++] = int32_t(c);
+          T* dv = dvec.data() + 3 * c;
+          dv[0] = dv[1] = dv[2] = T(0);
+          if (zbl) {
+            const int mi = in.mu[i], mj = in.mu[j];
+            const double rmax = std::min(zbl_factor * (zbl_rcov[mi] + zbl_rcov[mj]), rcut);
+            const double r = std::max(std::sqrt(r2), 1e-8);
+            if (r < rmax) {
+              double e, de;
+              repulsion(r, zbl_z[mi], zbl_z[mj], rmax, &e, &de);
+              ez += 0.5 * e;
+              dv[0] = T(0.5 * de * vx / r);
+              dv[1] = T(0.5 * de * vy / r);
+              dv[2] = T(0.5 * de * vz / r);
+            }
           }
         }
+        nact[i] = nbond;
+        eat[i] = ez;
+        if (core) {
+          const double u = std::min(std::max(ez / zc, 0.0), 1.0), v = 1.0 - u;
+          core_c[i] = 1.0 - u * u * u * (10.0 - 15.0 * u + 6.0 * u * u);
+          core_dc[i] = -30.0 * u * u * v * v / zc;
+        }
       }
-      nact[i] = nbond;
-      eat[i] = ez;
-      if (core) {
-        const double u = std::min(std::max(ez / zc, 0.0), 1.0), v = 1.0 - u;
-        core_c[i] = 1.0 - u * u * u * (10.0 - 15.0 * u + 6.0 * u * u);
-        core_dc[i] = -30.0 * u * u * v * v / zc;
-      }
+      // every atom's geometry block (outside OpenMP: an allocation failure must reach the caller)
+      goff[0] = 0;
+      for (int i = 0; i < n; ++i) goff[i + 1] = goff[i] + int64_t(geo_block(int(round_up(nact[i], W))));
+      geo.reserve(size_t(std::max<int64_t>(goff[n], 1)));
     }
-    // every atom's geometry block (outside OpenMP: an allocation failure must reach the caller)
-    goff[0] = 0;
-    for (int i = 0; i < n; ++i) goff[i + 1] = goff[i] + int64_t(geo_block(int(round_up(nact[i], W))));
-    geo.reserve(size_t(std::max<int64_t>(goff[n], 1)));
 #pragma omp parallel num_threads(nthreads)
     {
 #ifdef _OPENMP
@@ -2281,50 +2312,52 @@ template <typename T> struct Engine {
       const bool t0 = true;
 #endif
       try {
-        // PRE: geometry; layer 0 and the first message
-#pragma omp for schedule(dynamic, chunk)
-        for (int i = 0; i < n; ++i) {
-          const int nbond = nact[i];
-          const int32_t* bonds = act.data() + in.off[i];
-          T* blk = geo.data() + goff[i];
-          bond_block(in, i, nbond, bonds, blk);
-          const Layer& L0 = lay[0];
-          const Layer& L1 = lay[1];
-          const int nbs = int(round_up(nbond, W));
-          species_map(w, in, nbond, bonds);
-          T* A = Abuf[0].data() + size_t(i) * L0.asz;
-          layer0_density(w, blk, nbs, nbond, in.mu[i], A);
-          if (gate) fgate[i] = gate_apply(0, A);
-          T* I = Ibuf[1].data() + size_t(i) * L1.nI * L1.B[0].Cp;
-          std::memset(I, 0, sizeof(T) * size_t(L1.nI) * L1.B[0].Cp);
-          for (size_t bi = 0; bi < L0.B.size(); ++bi) {
-            const Block& K = L0.B[bi];
-            std::memcpy(w.P.data(), A + K.aoff, sizeof(T) * size_t(K.nbase) * K.Cp);
-            products_forward(K, w.P.data());
-            reduce_add(1, int(bi), w.P.data(), I);
-          }
-        }
-        if (t0) clk[1] = now();
-        // MID: layers 1 .. L-2
-        for (int t = 1; t < L - 1; ++t) {
-          const Layer& Ly = lay[t];
-          const Layer& Ln = lay[t + 1];
-          const Block& K = Ly.B[0];
+        if (!resume) {
+          // PRE: geometry; layer 0 and the first message
 #pragma omp for schedule(dynamic, chunk)
           for (int i = 0; i < n; ++i) {
             const int nbond = nact[i];
             const int32_t* bonds = act.data() + in.off[i];
-            T* A = Abuf[t].data() + size_t(i) * Ly.asz;
-            density(Ly, w, in, i, geo.data() + goff[i], int(round_up(nbond, W)), nbond, bonds, Ibuf[t].data(), A);
-            if (gate) fgate[size_t(t) * n + i] = gate_apply(t, A);
-            std::memcpy(w.P.data(), A, sizeof(T) * size_t(K.nbase) * K.Cp);
-            products_forward(K, w.P.data());
-            T* I = Ibuf[t + 1].data() + size_t(i) * Ln.nI * Ln.B[0].Cp;
-            std::memset(I, 0, sizeof(T) * size_t(Ln.nI) * Ln.B[0].Cp);
-            reduce_add(t + 1, 0, w.P.data(), I);
+            T* blk = geo.data() + goff[i];
+            bond_block(in, i, nbond, bonds, blk);
+            const Layer& L0 = lay[0];
+            const Layer& L1 = lay[1];
+            const int nbs = int(round_up(nbond, W));
+            species_map(w, in, nbond, bonds);
+            T* A = Abuf[0].data() + size_t(i) * L0.asz;
+            layer0_density(w, blk, nbs, nbond, in.mu[i], A);
+            if (gate) fgate[i] = gate_apply(0, A);
+            T* I = Ibuf[1].data() + size_t(i) * L1.nI * L1.B[0].Cp;
+            std::memset(I, 0, sizeof(T) * size_t(L1.nI) * L1.B[0].Cp);
+            for (size_t bi = 0; bi < L0.B.size(); ++bi) {
+              const Block& K = L0.B[bi];
+              std::memcpy(w.P.data(), A + K.aoff, sizeof(T) * size_t(K.nbase) * K.Cp);
+              products_forward(K, w.P.data());
+              reduce_add(1, int(bi), w.P.data(), I);
+            }
           }
+          if (t0) clk[1] = now();
+          // MID: layers 1 .. L-2
+          for (int t = 1; t < L - 1; ++t) {
+            const Layer& Ly = lay[t];
+            const Layer& Ln = lay[t + 1];
+            const Block& K = Ly.B[0];
+#pragma omp for schedule(dynamic, chunk)
+            for (int i = 0; i < n; ++i) {
+              const int nbond = nact[i];
+              const int32_t* bonds = act.data() + in.off[i];
+              T* A = Abuf[t].data() + size_t(i) * Ly.asz;
+              density(Ly, w, in, i, geo.data() + goff[i], int(round_up(nbond, W)), nbond, bonds, Ibuf[t].data(), A);
+              if (gate) fgate[size_t(t) * n + i] = gate_apply(t, A);
+              std::memcpy(w.P.data(), A, sizeof(T) * size_t(K.nbase) * K.Cp);
+              products_forward(K, w.P.data());
+              T* I = Ibuf[t + 1].data() + size_t(i) * Ln.nI * Ln.B[0].Cp;
+              std::memset(I, 0, sizeof(T) * size_t(Ln.nI) * Ln.B[0].Cp);
+              reduce_add(t + 1, 0, w.P.data(), I);
+            }
+          }
+          if (t0) clk[2] = now();
         }
-        if (t0) clk[2] = now();
         // LAST: the last layer, the features, the readout, the last layer's gradient
         const int tl = L - 1;
         const Layer& LL = lay[tl];
@@ -2363,10 +2396,27 @@ template <typename T> struct Engine {
                 dxr[c] = s / q / fstd[c];
               }
             }
+          if (mode == 1) {
+            for (int r = 0; r < m; ++r)
+              for (int c = 0; c < F; ++c) xio[size_t(i0 + r) * F + c] = float(x[size_t(r) * F_ld + c]);
+            continue;
+          }
           double eb[512], hs[512];
-          const double tr = t0 ? now() : 0.0;
-          readout(w, m, Mp, in.mu + i0, eb, core ? core_c.data() + i0 : nullptr, hs);
-          if (t0) timers[5] += now() - tr;
+          if (resume) {
+            for (int r = 0; r < m; ++r) {
+              const int i = i0 + r;
+              hs[r] = double(hs_in[i]);
+              eb[r] = hs[r] * scale + e0[in.mu[i]];
+              T* g = w.gx.data() + size_t(r) * mlp[0].nin_p;
+              const T cwi = T(core ? core_c[i] : 1.0);
+              for (int c = 0; c < F; ++c) g[c] = T(gx_in[size_t(i) * F + c]) * cwi;
+              for (int c = F; c < mlp[0].nin_p; ++c) g[c] = T(0);
+            }
+          } else {
+            const double tr = t0 ? now() : 0.0;
+            readout(w, m, Mp, in.mu + i0, eb, core ? core_c.data() + i0 : nullptr, hs);
+            if (t0) timers[5] += now() - tr;
+          }
           for (int r = 0; r < m; ++r) {
             const int i = i0 + r;
             const double el = core ? hs[r] * scale : 0.0;      // the learned energy, which the core switch scales
@@ -2397,44 +2447,47 @@ template <typename T> struct Engine {
           }
         }
         if (t0) clk[3] = now();
-        // BACK: layers L-2 .. 0
-        for (int t = L - 2; t >= 0; --t) {
+        if (mode != 1) {
+          // BACK: layers L-2 .. 0
+          for (int t = L - 2; t >= 0; --t) {
 #pragma omp for schedule(dynamic, chunk)
-          for (int k = 0; k < n; ++k) back_atom(w, in, t, k, nact[k], act.data() + in.off[k]);
-        }
-        if (t0) clk[4] = now();
-        // FORCE: dE/d(bond) of the atom's bonds minus that of their reverses; virial
-        double lv[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-#pragma omp for schedule(static)
-        for (int k = 0; k < n; ++k) {
-          const int nbond = nact[k];
-          const int32_t* bonds = act.data() + in.off[k];
-          double fx = 0, fy = 0, fz = 0;
-          for (int b = 0; b < nbond; ++b) {
-            const int c = bonds[b], j = in.cj[c];
-            const T* d = dvec.data() + 3 * size_t(c);
-            const T* dr = dvec.data() + 3 * size_t(in.rev[c]);
-            fx += double(d[0]) - double(dr[0]);
-            fy += double(d[1]) - double(dr[1]);
-            fz += double(d[2]) - double(dr[2]);
-            const double* sh = in.csh + 3 * size_t(c);
-            const double v[3] = {in.pos[3 * j] - in.pos[3 * k] + sh[0], in.pos[3 * j + 1] - in.pos[3 * k + 1] + sh[1],
-                                 in.pos[3 * j + 2] - in.pos[3 * k + 2] + sh[2]};
-            for (int a = 0; a < 3; ++a)
-              for (int bb = 0; bb < 3; ++bb) lv[3 * a + bb] += v[a] * double(d[bb]);
+            for (int k = 0; k < n; ++k) back_atom(w, in, t, k, nact[k], act.data() + in.off[k]);
           }
-          forces[3 * k] = fx;
-          forces[3 * k + 1] = fy;
-          forces[3 * k + 2] = fz;
-        }
+          if (t0) clk[4] = now();
+          // FORCE: dE/d(bond) of the atom's bonds minus that of their reverses; virial
+          double lv[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+#pragma omp for schedule(static)
+          for (int k = 0; k < n; ++k) {
+            const int nbond = nact[k];
+            const int32_t* bonds = act.data() + in.off[k];
+            double fx = 0, fy = 0, fz = 0;
+            for (int b = 0; b < nbond; ++b) {
+              const int c = bonds[b], j = in.cj[c];
+              const T* d = dvec.data() + 3 * size_t(c);
+              const T* dr = dvec.data() + 3 * size_t(in.rev[c]);
+              fx += double(d[0]) - double(dr[0]);
+              fy += double(d[1]) - double(dr[1]);
+              fz += double(d[2]) - double(dr[2]);
+              const double* sh = in.csh + 3 * size_t(c);
+              const double v[3] = {in.pos[3 * j] - in.pos[3 * k] + sh[0], in.pos[3 * j + 1] - in.pos[3 * k + 1] + sh[1],
+                                   in.pos[3 * j + 2] - in.pos[3 * k + 2] + sh[2]};
+              for (int a = 0; a < 3; ++a)
+                for (int bb = 0; bb < 3; ++bb) lv[3 * a + bb] += v[a] * double(d[bb]);
+            }
+            forces[3 * k] = fx;
+            forces[3 * k + 1] = fy;
+            forces[3 * k + 2] = fz;
+          }
 #pragma omp critical
-        for (int a = 0; a < 9; ++a) vir[a] += lv[a];
+          for (int a = 0; a < 9; ++a) vir[a] += lv[a];
+        }
       } catch (const std::exception& e) {
 #pragma omp critical
         err = e.what();
       }
     }
     if (!err.empty()) throw std::runtime_error(err);
+    if (mode == 1) return 0;
     clk[5] = now();
     for (int k = 0; k < 5; ++k) timers[k] += clk[k + 1] - clk[k];
     double E = 0.0;
@@ -2489,6 +2542,20 @@ int compute(void* hp, int n, const double* pos, const int32_t* mu, const int64_t
   }
 }
 
+template <typename T>
+int split(void* hp, int mode, int n, const double* pos, const int32_t* mu, const int64_t* off, const int32_t* cj,
+          const double* csh, const int32_t* rev, float* x, const float* hs, const float* gx, double* energy,
+          double* e_atoms, double* forces, double* virial, int64_t* nbonds, int nthreads, char* err, int len) {
+  try {
+    auto* h = static_cast<Handle<T>*>(hp);
+    typename Engine<T>::Input in{n, pos, mu, off, cj, csh, rev};
+    return h->eng.compute(in, energy, e_atoms, forces, virial, nbonds, nthreads, mode, x, hs, gx);
+  } catch (const std::exception& e) {
+    set_err(err, len, e.what());
+    return 1;
+  }
+}
+
 }  // namespace
 
 extern "C" {
@@ -2509,6 +2576,34 @@ int vv_compute_f64(void* h, int n, const double* pos, const int32_t* mu, const i
                    const double* csh, const int32_t* rev, double* energy, double* e_atoms, double* forces,
                    double* virial, int64_t* nbonds, int nthreads, char* err, int len) {
   return compute<double>(h, n, pos, mu, off, cj, csh, rev, energy, e_atoms, forces, virial, nbonds, nthreads, err, len);
+}
+int vv_nfeat_f32(void* h) { return static_cast<Handle<float>*>(h)->eng.F; }
+int vv_nfeat_f64(void* h) { return static_cast<Handle<double>*>(h)->eng.F; }
+int vv_features_f32(void* h, int n, const double* pos, const int32_t* mu, const int64_t* off, const int32_t* cj,
+                    const double* csh, const int32_t* rev, float* x, int nthreads, char* err, int len) {
+  double e, v[9];
+  int64_t nb;
+  return split<float>(h, 1, n, pos, mu, off, cj, csh, rev, x, nullptr, nullptr, &e, nullptr, nullptr, v, &nb, nthreads,
+                      err, len);
+}
+int vv_features_f64(void* h, int n, const double* pos, const int32_t* mu, const int64_t* off, const int32_t* cj,
+                    const double* csh, const int32_t* rev, float* x, int nthreads, char* err, int len) {
+  double e, v[9];
+  int64_t nb;
+  return split<double>(h, 1, n, pos, mu, off, cj, csh, rev, x, nullptr, nullptr, &e, nullptr, nullptr, v, &nb, nthreads,
+                       err, len);
+}
+int vv_finish_f32(void* h, int n, const double* pos, const int32_t* mu, const int64_t* off, const int32_t* cj,
+                  const double* csh, const int32_t* rev, const float* hs, const float* gx, double* energy,
+                  double* e_atoms, double* forces, double* virial, int64_t* nbonds, int nthreads, char* err, int len) {
+  return split<float>(h, 2, n, pos, mu, off, cj, csh, rev, nullptr, hs, gx, energy, e_atoms, forces, virial, nbonds,
+                      nthreads, err, len);
+}
+int vv_finish_f64(void* h, int n, const double* pos, const int32_t* mu, const int64_t* off, const int32_t* cj,
+                  const double* csh, const int32_t* rev, const float* hs, const float* gx, double* energy,
+                  double* e_atoms, double* forces, double* virial, int64_t* nbonds, int nthreads, char* err, int len) {
+  return split<double>(h, 2, n, pos, mu, off, cj, csh, rev, nullptr, hs, gx, energy, e_atoms, forces, virial, nbonds,
+                       nthreads, err, len);
 }
 void vv_timers_f32(void* h, double* out) {
   std::memcpy(out, static_cast<Handle<float>*>(h)->eng.timers, 6 * sizeof(double));

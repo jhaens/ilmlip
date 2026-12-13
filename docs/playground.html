@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Try it · ILMlip</title>
+  <meta name="description" content="Run ASE with an ILMlip model in your browser: build or upload a structure, relax it, run molecular dynamics, NEB, vibrations and equations of state. Nothing is installed, and your structures stay on your device.">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/playground/app.css">
+  <script src="assets/coi.js"></script>
+  <script src="assets/site.js" defer></script>
+  <script src="assets/playground/plots.js" defer></script>
+  <script src="assets/playground/reference.js" defer></script>
+  <script src="assets/playground/app.js" defer></script>
+</head>
+<body>
+  <main class="pg">
+    <div class="stage">
+      <div class="viewer" id="viewer" role="region" aria-label="Structure viewer">
+        <div class="adv" id="adv" role="alertdialog" aria-modal="true" aria-live="polite" aria-labelledby="adv-text" hidden>
+          <div class="adv-box">
+            <p id="adv-text"></p>
+            <div class="bar" id="adv-bar" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+            <p class="small" id="adv-size"></p>
+            <div class="adv-btns"><button type="button" class="btn primary" id="adv-retry" hidden>Retry</button><button type="button" class="btn" id="adv-cancel">Cancel</button></div>
+          </div>
+        </div>
+        <div class="gate" id="gate">
+          <div class="gate-box">
+            <h2>ASE and ILMlip, in your browser</h2>
+            <p id="gate-text">The first visit downloads about 40 MB (Python, ASE and the ILMlip engine). It is cached afterwards. Structures and files you load stay on your device; names and SMILES you look up are sent to PubChem and NCI, and the libraries load from public CDNs.</p>
+            <div class="bar" id="load-bar" role="progressbar" aria-label="Loading progress" aria-valuemin="0" aria-valuemax="100" hidden><i></i></div>
+            <p class="small" id="load-text" aria-live="polite"></p>
+            <p class="small" id="gate-licence">ILMlip and its models are free for noncommercial use under the <a href="https://github.com/jhaens/ilmlip/blob/main/LICENSE.md" target="_blank" rel="noopener">PolyForm Noncommercial License 1.0.0</a>. Commercial use needs a separate licence. By starting you agree to use it under these terms.</p>
+            <button type="button" class="btn primary" id="start">Start</button>
+          </div>
+        </div>
+        <div class="drop" id="drop" hidden>Drop a structure file</div>
+      </div>
+      <div class="vbar" id="vbar" role="group" aria-label="View" hidden>
+        <label class="sr" for="v-style">Style</label>
+        <select id="v-style"><option value="ball-stick">Ball and stick</option><option value="spacefill">Space filling</option><option value="wireframe">Wireframe</option></select>
+        <button type="button" class="chip" id="v-forces" aria-pressed="false">Forces</button>
+        <button type="button" class="chip" id="v-cell" aria-pressed="true">Cell</button>
+      </div>
+      <div class="scrub" id="scrub" hidden>
+        <label class="sr" for="frame">Frame</label>
+        <input type="range" id="frame" min="0" max="0" value="0">
+        <output id="frame-info" for="frame"></output>
+      </div>
+    </div>
+
+    <div class="ctl" id="ctl">
+      <div class="runbar">
+        <div class="row">
+          <h1>Try it</h1>
+          <button type="button" class="btn primary" id="run" disabled>Run</button>
+          <button type="button" class="btn" id="stop" disabled>Stop</button>
+          <button type="button" class="btn" id="reset" disabled>Reset</button>
+        </div>
+        <div class="fld thr" id="compute-box" hidden><label for="compute">Compute</label><select id="compute"></select><small id="gpu-note"></small></div>
+        <div class="bar" id="run-bar" role="progressbar" aria-label="Run progress" aria-valuemin="0" aria-valuemax="100" hidden><i></i></div>
+        <p class="small" id="run-text" aria-live="polite"></p>
+        <div class="statsrow"><p class="stats" id="stats" aria-live="off"></p><button type="button" class="speed-i" id="speed-info" hidden aria-label="How these speeds relate to the paper and the Performance page" aria-expanded="false" aria-controls="speed-note" title="About these speeds">i</button></div>
+        <p class="small speednote" id="speed-note" role="note" hidden>These speeds are not comparable with the paper or the <a href="performance.html">Performance</a> page. There, native code is timed: ASE with the C++ engine on two laptop cores, and JAX on one NVIDIA B200. Here ASE runs in Python on WebAssembly inside one browser tab, with live rendering, so it is slower per atom. The optional GPU compute helps the larger models only.</p>
+        <div id="error" class="err" role="alert" hidden></div>
+      </div>
+
+      <section class="pn" aria-labelledby="h-struct">
+        <h2 id="h-struct"><span>1</span> Structure</h2>
+        <div class="row">
+          <input type="file" id="file" accept=".xyz,.extxyz,.cif,.vasp,.poscar,.contcar,.traj,.pdb,.json,.gen,.res,.cube,POSCAR*,CONTCAR*" hidden>
+          <button type="button" class="btn" id="pick">Open file</button>
+          <span class="hint">or drop it on the viewer, or paste text</span>
+        </div>
+        <details class="more"><summary>Paste xyz, extxyz, CIF or POSCAR text</summary>
+          <label class="sr" for="paste">Structure text</label>
+          <textarea id="paste" rows="5" spellcheck="false" placeholder="3&#10;water&#10;O 0 0 0&#10;H 0.76 0.59 0&#10;H -0.76 0.59 0"></textarea>
+          <button type="button" class="btn" id="paste-go">Load text</button>
+        </details>
+        <details class="more" id="build-box"><summary>Build</summary>
+          <div id="build"></div>
+          <div class="row"><button type="button" class="btn" id="b-lookup" hidden>Generate 3D</button><span class="hint" id="b-status" role="status" aria-live="polite">Changes build the structure right away.</span></div>
+          <p class="small" id="b-lookup-note" hidden>The text is sent to PubChem / NCI.</p>
+        </details>
+        <p class="info" id="s-info" aria-live="polite">No structure yet.</p>
+        <p class="small" id="s-note"></p>
+        <p class="warn" id="s-warn" hidden></p>
+      </section>
+
+      <section class="pn" aria-labelledby="h-model">
+        <h2 id="h-model"><span>2</span> Model</h2>
+        <label class="sr" for="model">Model</label>
+        <select id="model" disabled><option>Loading</option></select>
+        <p class="info" id="m-info"></p>
+        <div id="m-cs" hidden>
+          <div class="fld"><label for="m-charge">Charge</label><input type="number" id="m-charge" value="0" step="1" min="-20" max="20"></div>
+          <div class="fld"><label for="m-spin">Spin multiplicity</label><input type="number" id="m-spin" value="1" step="1" min="1" max="21"></div>
+          <p class="hint" id="m-cs-hint"></p>
+        </div>
+        <div class="els-box" id="m-el" hidden>
+          <p class="small" id="m-el-sum"></p>
+          <div class="els" id="m-el-list" role="img"></div>
+        </div>
+        <p class="small">More about the models on <a href="models.html">Models</a>.</p>
+      </section>
+
+      <section class="pn" aria-labelledby="h-task">
+        <h2 id="h-task"><span>3</span> Task</h2>
+        <label class="sr" for="task">Task</label>
+        <select id="task"></select>
+        <p class="info" id="t-text"></p>
+        <p class="warn" id="t-warn" hidden></p>
+        <div id="t-tabs"></div>
+        <div id="t-form"></div>
+        <div id="t-code" hidden>
+          <p class="warn" id="c-warn" hidden>Custom code from a link: read it before running</p>
+          <div class="ed" id="ed">
+            <pre inert><code class="language-python"></code></pre>
+            <textarea id="code" spellcheck="false" aria-label="Python code" wrap="off"></textarea>
+          </div>
+          <div class="row"><button type="button" class="btn" id="code-reset" hidden>Reset code</button><button type="button" class="btn" id="code-copy">Copy code</button></div>
+        </div>
+      </section>
+
+      <section class="pn" aria-labelledby="h-res">
+        <h2 id="h-res"><span>4</span> Results</h2>
+        <div id="plots" class="plots"></div>
+        <div class="table"><table id="props" hidden><caption class="sr">Properties of the current frame</caption><tbody></tbody></table></div>
+        <details class="more" id="log-box" hidden><summary>Output</summary><pre tabindex="0"><code id="log"></code></pre></details>
+        <div class="dl" role="group" aria-label="Downloads">
+          <button type="button" class="btn" data-fmt="extxyz">extxyz</button>
+          <button type="button" class="btn" data-fmt="xyz">xyz</button>
+          <button type="button" class="btn" data-fmt="traj">traj</button>
+          <button type="button" class="btn" data-fmt="poscar">POSCAR</button>
+          <button type="button" class="btn" id="share">Copy link</button>
+        </div>
+        <p class="small" id="share-note" aria-live="polite"></p>
+      </section>
+
+      <section class="pn" id="vib" aria-labelledby="h-vib" hidden>
+        <h2 id="h-vib">Vibrational modes</h2>
+        <p class="info" id="vib-sum"></p>
+        <div id="vib-spec"></div>
+        <div class="vtable" tabindex="0" aria-label="Vibrational modes">
+          <table id="vib-table"><thead><tr><th scope="col">Mode</th><th scope="col">cm<sup>-1</sup></th><th scope="col">THz</th></tr></thead><tbody></tbody></table>
+        </div>
+        <p class="small">Click a mode to animate it in the viewer.</p>
+        <div class="row"><button type="button" class="btn" id="vib-back" hidden>Back to the structure</button></div>
+      </section>
+
+      <section class="pn" id="eos" aria-labelledby="h-eos" hidden>
+        <h2 id="h-eos">Equation of state</h2>
+        <div id="eos-plot"></div>
+        <div class="table"><table id="eos-table"><caption class="sr">Fit of the equation of state</caption><tbody></tbody></table></div>
+        <p class="warn" id="eos-note" hidden></p>
+        <p class="small">Click a point to show that structure in the viewer.</p>
+        <div class="row"><button type="button" class="btn" id="eos-csv">Download CSV</button></div>
+      </section>
+
+      <p class="limits small">The page runs ASE in Python on WebAssembly on a few CPU threads: a few thousand atoms run at a few steps per second, and 50 000 atoms is the upper limit. For GPUs and large systems see the <a href="guide-md.html">MD guide</a> and <a href="performance.html">Performance</a>.</p>
+    </div>
+    <noscript>
+      <h1>Try it</h1>
+      <p>This page runs ASE and ILMlip in your browser and needs JavaScript. To run a model without it, follow <a href="getstarted.html">Get started</a>, or see the <a href="guide-md.html">MD guide</a>.</p>
+    </noscript>
+  </main>
+</body>
+</html>
