@@ -84,6 +84,9 @@ class App:
     def wait(self):
         # Run enables once the structure is loaded and the model is set
         self.page.wait_for_function("document.getElementById('run')?.disabled === false", timeout=BOOT_MS)
+        # back to Settings if a test left the Code tab open
+        if not self.page.is_visible("#t-form") and self.page.locator("#t-tabs").count():
+            self.page.locator("#t-tabs").get_by_text("Settings", exact=True).click()
         return self.page
 
     def close(self):
@@ -110,6 +113,7 @@ def boot(browser, site):
         "link": App(browser, site, "#" + quote(json.dumps({"m": "EMT", "t": "relax", "p": {"fmax": 0.123, "optimizer": "FIRE"}})),
                     viewport={"width": 1280, "height": 800}),
         "example": App(browser, site, "#" + quote(json.dumps({"e": "graphene"})), viewport={"width": 1280, "height": 800}),
+        "saddle": App(browser, site, "#" + quote(json.dumps({"e": "al-adatom-hop"})), viewport={"width": 1280, "height": 800}),
         "hostile": App(browser, site, "#" + HOSTILE, viewport={"width": 1280, "height": 800}),
         "mobile": App(browser, site, viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, device_scale_factor=2),
     }

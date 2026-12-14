@@ -78,18 +78,30 @@
       docs: [["ASE NEB", ASE + "neb.html"], ["our NEB guide", "guide-neb.html"]],
       fields: [{ key: "final", label: "Final structure", type: "file" }, num("n_images", "Images", 5, 3, 15, 1), num("fmax", "fmax (eV/Å)", 0.05, 0.005, 5, 0.005),
         num("steps", "Max steps", 100, 1, 2000, 1), chk("climb", "Climbing image", true)] },
+    saddle: { label: "Saddle point (dimer)", text: "Climbs from this structure to the nearest first-order saddle point, the transition state, with the dimer method. Start close to it, for example half way along a hop. See ",
+      docs: [["ASE dimer", ASE + "dimer.html"]],
+      fields: [num("displacement", "First guess of the mode (Å)", 0.1, 0.001, 2, 0.01, "Size of the random displacement that sets the first dimer axis"),
+        txt("displace", "Atoms to displace", "", [], "Indices such as 12 or 3, 7-9; empty: all free atoms", (v) => (v.trim() && _idxBad(v) ? "Indices like 12 or 3, 7-9" : "")),
+        num("fmax", "fmax (eV/Å)", 0.02, 0.0001, 10, 0.005), num("steps", "Max steps", 300, 1, 5000, 1),
+        chk("check", "Check the curvature afterwards", true, "Finite-difference Hessian of the free atoms, up to 100 of them")] },
     vibrations: { label: "Vibrations", text: "Normal modes from central differences of the forces (6 N force calls). Without relaxing first, imaginary modes appear. See ",
       docs: [["ASE vibrations", ASE + "vibrations/vibrations.html"]], fields: [chk("relax", "Relax the structure first (recommended)", true, "BFGS to fmax 0.01 eV/Å, the cell stays fixed"), num("delta", "Displacement (Å)", 0.005, 0.001, 0.1, 0.001, "The error in the frequencies grows as the square of this")] },
+    phonons: { label: "Phonons", text: "Band structure and density of states from finite displacements in a supercell (6 force calls per atom of the cell). See ",
+      docs: [["ASE phonons", ASE + "phonons.html"]], fields: [chk("primitive", "Reduce to the primitive cell first", true, "Folds out repeated cells, so supercells show only their true branches"), chk("relax", "Relax the structure and cell first (recommended)", true, "Needs a model with stress"), num("supercell", "Supercell (n × n × n)", 3, 1, 8, 1, "Along every periodic direction"),
+        num("delta", "Displacement (Å)", 0.01, 0.001, 0.1, 0.001), num("mesh", "q-mesh for the DOS", 12, 4, 30, 1), num("sigma", "DOS broadening (THz)", 0.1, 0.01, 5, 0.05), num("points", "Band path points", 150, 20, 1000, 10)] },
+    elastic: { label: "Elastic constants", text: "The 6 × 6 stiffness matrix from the stress at small strains (12 stress calls), with bulk and shear moduli and the stability check. Needs a model with stress. See ",
+      docs: [["ASE stress and strain", ASE + "atoms.html#ase.Atoms.get_stress"]], fields: [chk("relax", "Relax the structure and cell first (recommended)", true), num("strain", "Strain (%)", 0.5, 0.01, 5, 0.1)] },
     eos: { label: "Equation of state", text: "Energy against volume and a fit. See ",
       docs: [["ASE EOS", ASE + "eos.html"]], fields: [num("points", "Points", 7, 3, 15, 1), num("strain", "Strain (%)", 5, 0.5, 20, 0.5), sel("eos", "Fit", "birchmurnaghan", EOS_FITS)] },
     script: { label: "Script", text: "Your own ASE code. The names atoms, calc, images and emit exist. See ",
       docs: [["the ASE documentation", "https://docs.ase-lib.org/"]], fields: [] },
   };
-  const PLOT_TASKS = new Set(["md", "relax", "neb", "script"]);
+  const PLOT_TASKS = new Set(["md", "relax", "neb", "saddle", "script"]);
+  const _idxBad = (v) => !/^\s*\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*\s*$/.test(v);
 
   function defaults(fields) { return Object.fromEntries(fields.map((f) => [f.key, f.def])); }
   S.params = Object.fromEntries(Object.entries(TASKS).map(([k, t]) => [k, defaults(t.fields)]));
-  S.buildKind = "surface";
+  S.buildKind = "bulk";
   S.buildVals = Object.fromEntries(Object.entries(BUILD).map(([k, b]) => [k, defaults(b.fields)]));
   S.pre = {};
   for (const k of ["surface", "bulk"]) { S.buildVals[k].a = REFERENCE.Cu[1]; S.pre[k] = { a: REFERENCE.Cu[1] }; }
@@ -231,6 +243,9 @@
         if (m.reset) S.viewer?.resetView();
         break;
       case "eos": S.eosResult = m.result; break;
+      case "phonons": S.phResult = m.result; break;
+      case "elastic": S.elResult = m.result; break;
+      case "saddle": S.saResult = m.result; break;
       case "series": onSeries(m); break;
       case "log": onLog(m); break;
       case "compute": S.gpuActive = m.mode === "gpu"; if (S.compute === "gpu") $("gpu-note").textContent = m.note; break;
@@ -242,18 +257,23 @@
     bar.firstElementChild.style.width = `${Math.round(f * 100)}%`;
     bar.setAttribute("aria-valuenow", String(Math.round(f * 100)));
   }
+  function setIndet(bar) {
+    bar.classList.add("indet");
+    bar.firstElementChild.style.width = "";
+    bar.removeAttribute("aria-valuenow");
+  }
   function onStatus(m) {
     if (m.stats) onStats(m.stats);
     if (m.stage === "run") {
       $("run-text").textContent = m.text || "";
       const bar = $("run-bar");
-      if (typeof m.progress === "number") setBar(bar, m.progress);
+      if (typeof m.progress === "number") setBar(bar, m.progress); else setIndet(bar);
       return;
     }
     $("load-text").textContent = m.text || "";
     const bar = $("load-bar");
     bar.hidden = m.stage === "ready";
-    if (typeof m.progress === "number") setBar(bar, m.progress); else { bar.classList.add("indet"); bar.removeAttribute("aria-valuenow"); }
+    if (typeof m.progress === "number") setBar(bar, m.progress); else setIndet(bar);
   }
 
   const fmtWall = (s) => (s < 60 ? `${s.toFixed(1)} s` : `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`);
@@ -283,7 +303,7 @@
   function onFrame(f) {
     if (!f) return;
     S.last = f;
-    if (!S.running) { S.nframes = 1; S.queue = []; S.fsteps = [frameX(f, 0)]; S.isTime = f.props?.time_ps != null; S.viewer?.setFrames([f]); setSlider(); fillProps(); return; }
+    if (!S.running) { S.nframes = 1; S.queue = []; S.fsteps = [frameX(f, 0)]; S.isTime = f.props?.time_ps != null; S.viewer?.setFrames([f], S.keepView); setSlider(); fillProps(); return; }
     S.queue.push(f);
     scheduleFlush();
   }
@@ -386,7 +406,7 @@
     const els = (s.elements || []).map(sym);
     const pbc = (s.pbc || []).every(Boolean) ? "periodic" : (s.pbc || []).some(Boolean) ? "partly periodic" : "non-periodic";
     const cell = s.cell && s.cell.length >= 9 ? [0, 1, 2].map((i) => Math.hypot(s.cell[3 * i], s.cell[3 * i + 1], s.cell[3 * i + 2])) : null;
-    $("s-info").textContent = `${s.formula}, ${s.n} atoms, ${pbc}${cell && cell.some((c) => c > 0) ? `, cell ${cell.map((c) => c.toFixed(2)).join(" × ")} Å` : ""}`;
+    $("s-info").textContent = `${s.formula}, ${s.n} atom${s.n === 1 ? "" : "s"}, ${pbc}${cell && cell.some((c) => c > 0) ? `, cell ${cell.map((c) => c.toFixed(2)).join(" × ")} Å` : ""}${s.primitive ? ", primitive cell" : ""}`;
     S.elements = els;
     $("s-note").textContent = s.note || "";
     checkSupport();
@@ -405,11 +425,19 @@
     cellNote();
   }
   function cellNote() {
-    const stress = S.model?.stress !== false;
-    const row = $("t-form").querySelector('[data-key="cell"]');
-    if (row) {
-      row.querySelector("input").disabled = !stress;
-      if (!stress && S.params.relax.cell) { S.params.relax.cell = false; row.querySelector("input").checked = false; requestTemplate(); }
+    const periodic = !S.struct || (S.struct.pbc || []).some(Boolean);
+    const c = S.struct?.cell, boxed = !!c && c.length >= 9 && Math.abs(c[0] * (c[4] * c[8] - c[5] * c[7]) - c[1] * (c[3] * c[8] - c[5] * c[6]) + c[2] * (c[3] * c[7] - c[4] * c[6])) > 1e-9;
+    const stress = S.model?.stress === false ? "Needs a model with stress" : "";
+    for (const [task, key] of [["relax", "cell"], ["phonons", "relax"]]) {
+      const box0 = task === "relax";
+      const why = stress || (!periodic && !(box0 && boxed) ? (box0 ? "Needs a cell: add vacuum in the builder" : "Needs a periodic structure") : "");
+      const note = !why && box0 && !periodic && S.params[task][key] ? "The vacuum box is treated as periodic." : "";
+      const row = S.task === task && $("t-form").querySelector(`[data-key="${key}"]`);
+      if (!row) continue;
+      const box = row.querySelector("input"), small = row.querySelector("small");
+      if (small) { small.dataset.help ??= small.textContent; small.textContent = why || note || small.dataset.help; }
+      box.disabled = !!why;
+      if (why && S.params[task][key]) { S.params[task][key] = false; box.checked = false; requestTemplate(); }
     }
   }
 
@@ -425,6 +453,7 @@
       resetResults();
       if (v?.frame) onFrame(v.frame);
       S.initial = S.last ?? frame;
+      if (!S.keepView) S.undo = [];
       structInfo(v);
       const big = v?.n > 10000, want = big ? "spacefill" : S.autoStyle ? "ball-stick" : null;
       if (want) { $("v-style").value = want; S.viewer?.setStyle(want); S.autoStyle = big; }
@@ -436,6 +465,27 @@
       return false;
     }
   }
+  // a drag in the viewer: the moved atoms become the structure, the old one goes on the undo stack
+  async function applyStruct(f) {
+    S.keepView = true; S.buildSpec = null;
+    try { return await loadStructure({ source: "file", name: "edited.xyz", text: extxyz(f) }); } finally { S.keepView = false; }
+  }
+  async function editPositions(p) {
+    const f0 = S.initial;
+    if (!f0 || p.length !== 3 * f0.numbers.length) return;
+    const undo = S.undo ?? [];
+    if (await applyStruct({ ...f0, positions: Float64Array.from(p) })) { S.undo = [...undo, f0].slice(-50); $("s-info").textContent += " (edited)"; updateHash(); }
+    else S.viewer?.setFrames([f0], true);
+  }
+  async function undoEdit() {
+    const f = S.undo?.at(-1);
+    if (!f || S.running) return;
+    const rest = S.undo.slice(0, -1);
+    if (await applyStruct(f)) { S.undo = rest; if (rest.length) $("s-info").textContent += " (edited)"; updateHash(); }
+  }
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z" && !e.target.closest?.("input, textarea, select, [contenteditable]") && S.undo?.length) { e.preventDefault(); undoEdit(); }
+  });
   const showLookup = () => { S.needLookup = true; lookupUi(); };
   const setStatus = (t) => { $("b-status").textContent = t; };
   function lookupUi() {
@@ -443,16 +493,23 @@
     $("b-lookup").hidden = $("b-lookup-note").hidden = hide;
     $("b-lookup").textContent = sm ? "Generate 3D" : "Look up online";
   }
+  function newStructureDefaults() {
+    if (S.params.phonons.primitive) return;
+    S.params.phonons.primitive = true;
+    if (S.task === "phonons") renderTask();
+  }
   async function loadFile(file) {
     if (file.size > 20e6) { showError(new Error("That file is larger than 20 MB, too big for the browser.")); return; }
     S.buildSpec = null;
+    newStructureDefaults();
     await loadStructure({ source: "file", name: file.name, bytes: await file.arrayBuffer() });
     updateHash();
   }
-  async function loadText(text) {
+  async function loadText(text, fromUser = true) {
     const L = text.split(/\r?\n/), poscar = L.length > 7 && /^\s*[\d.]+\s*$/.test(L[1]) && L.slice(5, 10).some((l) => /^\s*(direct|cartesian)/i.test(l));
     const name = /^\s*data_/m.test(text) ? "pasted.cif" : /^\s*(HETATM|ATOM )/m.test(text) ? "pasted.pdb" : poscar ? "POSCAR" : /Lattice\s*=/i.test(text) ? "pasted.extxyz" : "pasted.xyz";
     S.buildSpec = null;
+    if (fromUser) newStructureDefaults();
     await loadStructure({ source: "file", name, text });
     updateHash();
   }
@@ -526,7 +583,7 @@
   function stopSpin() { if (S.nativeSpin) { S.viewer?.setAutoRotate?.(false); S.nativeSpin = false; } S.spinning = false; }
 
   function resetResults() {
-    S.nframes = 0; S.follow = true; S.queue = []; S.extra = null; S.fsteps = []; S.isTime = false; S.stats = null; S.t0 = 0; S.vib = null; S.eosResult = null;
+    S.nframes = 0; S.follow = true; S.queue = []; S.extra = null; S.fsteps = []; S.isTime = false; S.stats = null; S.t0 = 0; S.vib = null; S.eosResult = S.phResult = S.elResult = S.saResult = null;
     for (const p of Object.values(S.plots)) p.remove();
     S.plots = {};
     $("log").textContent = ""; $("log-box").hidden = true;
@@ -534,7 +591,7 @@
     $("run-text").textContent = "";
     $("run-bar").hidden = true;
     paintStats();
-    $("vib").hidden = $("eos").hidden = true;
+    $("vib").hidden = $("eos").hidden = $("ph").hidden = $("el").hidden = $("sa").hidden = true;
     S.last = null;
     fillProps();
   }
@@ -681,6 +738,7 @@
     $("run").disabled = !S.ready || S.running || S.resetting || S.advBusy || !S.struct || bad || !S.model;
     $("stop").disabled = !S.running || S.stopping;
     $("reset").disabled = !S.ready || S.resetting;
+    $("export-py").disabled = $("export-ipynb").disabled = !S.initial || S.running;
     $("compute").disabled = S.running;
     $("b-lookup").disabled = !S.ready || S.running || ($("b-fields")?._bad?.size || 0) > 0;
     $("model").disabled = !S.ready || S.running || S.advBusy;
@@ -820,10 +878,10 @@
     S.running = true; S.stopping = false;
     resetResults();
     S.viewer?.clear();
-    S.runTask = S.task; S.vibResult = null; S.eosResult = null;
+    S.runTask = S.task; S.vibResult = S.eosResult = S.phResult = S.elResult = S.saResult = null;
     S.t0 = performance.now();
     refreshButtons();
-    const bar = $("run-bar"); bar.hidden = false; bar.classList.add("indet");
+    const bar = $("run-bar"); bar.hidden = false; setIndet(bar);
     const extra = {};
     let value = null, retry = null;
     try {
@@ -860,8 +918,15 @@
     fillProps(extra);
     paintStats();
     if (S.nframes > 1) { S.follow = true; syncFrame(S.nframes - 1); }
+    if (S.runTask === "relax" && S.params.relax.cell && S.last?.pbc?.every(Boolean) && !(S.struct?.pbc || []).every(Boolean)) {
+      const c = S.last.cell;
+      $("s-info").textContent = $("s-info").textContent.replace(/non-periodic|partly periodic/, "periodic").replace(/, cell .*? Å/, `, cell ${[0, 1, 2].map((i) => Math.hypot(c[3 * i], c[3 * i + 1], c[3 * i + 2]).toFixed(2)).join(" × ")} Å`);
+    }
     if (S.runTask === "vibrations") showVib(S.vibResult);
     if (S.runTask === "eos") showEos(S.eosResult);
+    if (S.runTask === "phonons") showPhonons(S.phResult);
+    if (S.runTask === "elastic") showElastic(S.elResult);
+    if (S.runTask === "saddle") showSaddle(S.saResult);
   }
   function stop() {
     S.stopping = true;
@@ -957,6 +1022,45 @@
     S.eosCsv = () => "volume_A3,energy_eV\n" + r.v.map((v, i) => `${v * r.n_atoms},${r.e[i] * r.n_atoms}`).join("\n") + "\n";
   }
 
+  function showPhonons(r) {
+    $("ph").hidden = !r;
+    if (!r) return;
+    $("ph-plot").replaceChildren();
+    if (r.structure) structInfo(r.structure);
+    S.plots.ph = window.ilmlipPlots.bands($("ph-plot"), r);
+    $("ph-sum").textContent = `${r.n_atoms} atoms in the cell, ${r.supercell.join("×")} supercell, frequencies ${r.f_min.toFixed(2)} to ${r.f_max.toFixed(2)} THz`;
+    $("ph-note").textContent = r.notes.join(" ");
+    $("ph-note").hidden = !r.notes.length;
+    S.phCsv = () => "q_path,mode,frequency_THz\n" + r.bands.flatMap((b, m) => b.map((f, i) => `${r.x[i]},${m},${f}`)).join("\n") + "\n";
+  }
+  function showElastic(r) {
+    $("el").hidden = !r;
+    if (!r) return;
+    const g = (v) => v.toFixed(1);
+    $("el-matrix").tBodies[0].innerHTML = r.C.map((row) => `<tr>${row.map((v) => `<td>${Math.abs(v) < 0.05 ? "0" : g(v)}</td>`).join("")}</tr>`).join("");
+    const rows = [["Stability (Born)", r.stable ? "stable: all eigenvalues of C are positive" : "unstable: C is not positive definite"]];
+    if (r.cubic) rows.push(["Cubic constants", `C11 = ${g(r.cubic.C11)}, C12 = ${g(r.cubic.C12)}, C44 = ${g(r.cubic.C44)} GPa, Zener ratio ${r.cubic.zener.toFixed(2)}`]);
+    if (r.stable) rows.push(["Bulk modulus B", `${g(r.B)} GPa (Voigt ${g(r.B_V)}, Reuss ${g(r.B_R)})`], ["Shear modulus G", `${g(r.G)} GPa (Voigt ${g(r.G_V)}, Reuss ${g(r.G_R)})`],
+      ["Young's modulus E", `${g(r.E)} GPa`], ["Poisson ratio", r.nu.toFixed(3)]);
+    $("el-table").tBodies[0].innerHTML = rows.map(([k, v]) => `<tr><th scope="row">${esc(k)}</th><td>${esc(v)}</td></tr>`).join("");
+    $("el-note").textContent = r.notes.join(" ");
+    $("el-note").hidden = !r.notes.length;
+    S.elCsv = () => r.C.map((row) => row.join(",")).join("\n") + "\n";
+  }
+
+  function showSaddle(r) {
+    $("sa").hidden = !r;
+    if (!r) return;
+    const neg = r.n_negative;
+    const rows = [["Status", r.converged ? `converged after ${r.steps} steps` : `not converged after ${r.steps} steps`],
+      ["Energy relative to the start", `${r.energy >= 0 ? "+" : ""}${r.energy.toFixed(4)} eV`]];
+    if (r.eigenvalues) rows.push(["Negative modes", `${neg}${neg === 1 ? " (a first-order saddle point)" : ""}`], ["Lowest eigenvalue", `${r.eigenvalues[0].toFixed(3)} eV/Å²`]);
+    $("sa-table").tBodies[0].innerHTML = rows.map(([k, v]) => `<tr><th scope="row">${esc(k)}</th><td>${esc(v)}</td></tr>`).join("");
+    $("sa-note").textContent = !r.converged ? "The search stopped before reaching fmax: raise the steps or start closer to the saddle point." : r.eigenvalues && neg !== 1 ? "A transition state has exactly one negative mode. Start closer to it or change the displacement." : "";
+    $("sa-note").hidden = !$("sa-note").textContent;
+    S.saCsv = () => "eigenvalue_eV_per_A2\n" + (r.eigenvalues ?? []).join("\n") + "\n";
+  }
+
   function save(blob, name) {
     const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: name });
     document.body.append(a); a.click(); a.remove();
@@ -967,6 +1071,30 @@
     try {
       const v = await call("export", { format: fmt });
       save(new Blob([v], { type: "application/octet-stream" }), fmt === "poscar" ? "POSCAR" : `ilmlip.${fmt}`);
+    } catch (e) { showError(e); }
+  }
+
+  const fileStem = () => {
+    return `ilmlip_${S.struct?.formula || "structure"}_${S.task}`;
+  };
+  async function snapshotB64() {
+    const bmp = await createImageBitmap(await S.viewer.snapshot());
+    const k = Math.min(1, 900 / bmp.width);
+    const c = Object.assign(document.createElement("canvas"), { width: Math.round(bmp.width * k), height: Math.round(bmp.height * k) });
+    c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+    return c.toDataURL("image/png").split(",")[1];
+  }
+  async function exportRun(fmt) {
+    clearError();
+    if (!S.initial) return;
+    try {
+      const cs = isCS(S.model) && !S.demo;
+      const image = fmt === "ipynb" ? await snapshotB64().catch(() => null) : null;
+      const link = shareUrl();
+      const text = await call("export_script", { fmt, code: $("code").value, model: S.demo ? null : S.model.name,
+        charge: cs ? S.charge : null, spin: cs ? S.spin : null, start: extxyz(S.initial), title: `ILMlip ${S.task}`,
+        image, page: link.url, page_note: link.note && "The structure is too large to embed in the link, so load it by hand." });
+      save(new Blob([text], { type: fmt === "py" ? "text/x-python" : "application/x-ipynb+json" }), `${fileStem()}.${fmt}`);
     } catch (e) { showError(e); }
   }
 
@@ -990,14 +1118,19 @@
   function readHash() {
     try { const h = JSON.parse(decodeURIComponent(location.hash.slice(1))); return h && typeof h === "object" ? h : {}; } catch { return {}; }
   }
-  async function share() {
+  function shareUrl() {
     const s = state();
     let note = "";
     if (!s.s && !s.e && S.initial) {
       const x = extxyz(S.initial);
       if (x.length < 6000) s.x = x; else note = "The structure is too large for a link.";
     }
-    const url = `${location.origin}${location.pathname}${location.search}#${hashOf(s)}`;
+    // parentheses are legal in a fragment but end a markdown link
+    const h = hashOf(s).replace(/\(/g, "%28").replace(/\)/g, "%29");
+    return { url: `${location.origin}${location.pathname}${location.search}#${h}`, note };
+  }
+  async function share() {
+    let { url, note } = shareUrl();
     try { await navigator.clipboard.writeText(url); note = `Link copied. ${note}`; } catch { note = `Copy the address bar. ${note}`; }
     $("share-note").textContent = note.trim();
   }
@@ -1067,6 +1200,7 @@
     $("b-lookup").onclick = () => build(buildSpec(), true);
     $("build").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.matches("input[type=text], input[type=number]")) { e.preventDefault(); if (S.buildKind === "smiles") { if (!$("b-lookup").disabled) $("b-lookup").click(); } else runPreview(); } });
     $("build").innerHTML = `<div class="fld"><label for="b-kind">Preset</label><select id="b-kind">${Object.entries(BUILD).map(([k, b]) => `<option value="${k}">${b.label}</option>`).join("")}</select></div><div id="b-fields"></div>`;
+    $("b-kind").value = S.buildKind;
     $("b-kind").onchange = (e) => { S.needLookup = false; S.buildKind = e.target.value; renderBuild(); schedulePreview(); };
     $("build-box").addEventListener("toggle", () => { if ($("build-box").open) schedulePreview(); });
     renderBuild();
@@ -1085,6 +1219,8 @@
     $("reset").onclick = resetAll;
     document.querySelectorAll("[data-fmt]").forEach((b) => (b.onclick = () => download(b.dataset.fmt)));
     $("share").onclick = share;
+    $("export-py").onclick = () => exportRun("py");
+    $("export-ipynb").onclick = () => exportRun("ipynb");
     $("model").onchange = (e) => setModel(e.target.value);
     for (const [id, key, lo, hi] of [["m-charge", "charge", -20, 20], ["m-spin", "spin", 1, 21]]) {
       $(id).oninput = (e) => {
@@ -1102,6 +1238,9 @@
       };
     }
     $("frame").oninput = (e) => { const i = +e.target.value; S.follow = i === +e.target.max; S.viewer?.setFrame(i); syncFrame(i); };
+    $("ph-csv").onclick = () => S.phCsv && save(new Blob([S.phCsv()], { type: "text/csv" }), "phonons.csv");
+    $("el-csv").onclick = () => S.elCsv && save(new Blob([S.elCsv()], { type: "text/csv" }), "elastic.csv");
+    $("sa-csv").onclick = () => S.saCsv && save(new Blob([S.saCsv()], { type: "text/csv" }), "saddle.csv");
     $("eos-csv").onclick = () => S.eosCsv && save(new Blob([S.eosCsv()], { type: "text/csv" }), "eos.csv");
     $("vib-back").onclick = () => {
       S.viewer?.pause?.();
@@ -1136,10 +1275,12 @@
   function setupCompute(init, want) {
     S.gpu = init.gpu || null;
     const cores = Math.min(8, navigator.hardwareConcurrency || 1);
-    const opts = init.threads ? [1, 2, 4, 8].filter((n) => n <= cores) : [];
+    // WebKit (Safari, every iOS browser): just CPU (auto threads) and GPU
+    const plain = /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Android/.test(navigator.userAgent);
+    const opts = init.threads && !plain ? [1, 2, 4, 8].filter((n) => n <= cores) : [];
     const o = (v, t) => `<option value="${v}">${t}</option>`;
-    $("compute").innerHTML = o("cpu", init.threads ? `CPU, auto (${cores} thread${cores > 1 ? "s" : ""})` : "CPU (wasm)")
-      + opts.map((n) => o("cpu" + n, `CPU, ${n} thread${n > 1 ? "s" : ""}`)).join("") + (S.gpu ? o("gpu", "GPU (WebGPU)") : "");
+    $("compute").innerHTML = o("cpu", plain ? "CPU" : init.threads ? `CPU, auto (${cores} thread${cores > 1 ? "s" : ""})` : "CPU (wasm)")
+      + opts.map((n) => o("cpu" + n, `CPU, ${n} thread${n > 1 ? "s" : ""}`)).join("") + (S.gpu ? o("gpu", plain ? "GPU" : "GPU (WebGPU)") : "");
     let saved = 0;
     try { saved = +localStorage.getItem("pg-threads") || 0; } catch { /* private mode */ }
     $("compute").value = S.gpu && want ? "gpu" : opts.includes(saved) ? "cpu" + saved : "cpu";
@@ -1170,7 +1311,8 @@
     S.vp ??= (async () => {
       if (!(await exists(URLS.viewer))) return false;
       const { createViewer } = await import(URLS.viewer.href);
-      S.viewer = await createViewer($("viewer"), { dark: scheme.matches });
+      S.viewer = await createViewer($("viewer"), { dark: scheme.matches, onEdit: editPositions, canEdit: () => !S.running });
+      window.__pg = S;
       S.viewer.onFrame?.((i) => { if (S.nframes > 1) syncFrame(i); });
       $("vbar").hidden = false;
       S.introF = introFrame();
@@ -1183,7 +1325,7 @@
 
   const introModel = () => S.models.find((m) => m.name === "OAM-XS-omat") || S.models.find((m) => !isCS(m)) || S.models[0];
   // load model, structure, MD parameters and caption of a preset without running it
-  async function applyPreset({ id = null, model, name, text, md, caption, style = "ball-stick" }) {
+  async function applyPreset({ id = null, model, name, text, md, task = "md", params = md, caption, style = "ball-stick" }) {
     if (S.running) return;
     S.charge = 0; S.spin = 1;
     for (const [k, v] of [["m-charge", 0], ["m-spin", 1]]) { $(k).value = v; $(k).classList.remove("invalid"); }
@@ -1194,8 +1336,8 @@
     S.example = id;
     $("v-cell").setAttribute("aria-pressed", "false"); S.viewer?.showCell(false);
     $("v-style").value = style; S.viewer?.setStyle(style);
-    S.task = "md";
-    Object.assign(S.params.md, md);
+    S.task = task;
+    Object.assign(S.params[task], defaults(TASKS[task].fields), params);
     $("run-text").textContent = caption;
     renderTask();
     spin(!id);
@@ -1215,9 +1357,9 @@
     } catch (e) { showError(e); return; }
     const ex = S.examples.find((x) => x.id === id);
     if (!ex) return;
-    await applyPreset({ id, model: ex.model, name: `${id}.xyz`, text: ex.build(), md: ex.md, caption: ex.caption, style: ex.view?.style });
+    await applyPreset({ id, model: ex.model, name: `${id}.xyz`, text: ex.build(), task: ex.task, params: ex.params ?? ex.md, caption: ex.caption, style: ex.view?.style });
   }
-  const EXAMPLE_LIST = [["peapod"], ["pb-nanoparticle"], ["water-droplet"], ["graphene"]];
+  const EXAMPLE_LIST = [["peapod"], ["pb-nanoparticle"], ["water-droplet"], ["graphene"], ["cu-phonons"], ["al-elastic"], ["al-adatom-hop"]];
 
   // back to the state of a fresh page load, without reloading the engine or models
   async function resetAll() {
@@ -1257,6 +1399,7 @@
       if (init.threads || init.gpu) { const g = readHash().g; S.gpuForce = g === 2; setupCompute(init, g === 1 || g === 2); }
       const r = await call("models");
       S.models = r.models;
+      S.demo = !!r.demo;
       S.advanced = r.advanced || {};
       for (const [name, e] of Object.entries(S.advanced)) if (!S.models.some((m) => m.name === name)) S.models.push({ ...e, name, adv: true });
       $("model").innerHTML = modelOptions();
@@ -1278,10 +1421,10 @@
         S.buildKind = kind; S.pre[kind] = null; sanitize(BUILD[kind].fields, h.s.args, S.buildVals[kind]); $("b-kind").value = kind; renderBuild();
         $("build-box").open = true;
         await build(buildSpec());
-      } else if (typeof h.x === "string") await loadText(h.x);
+      } else if (typeof h.x === "string") await loadText(h.x, false);
       else if (exId && EXAMPLE_LIST.some(([i]) => i === exId)) {
         await loadExample(exId);
-        if (h.t === "md" && h.p) { sanitize(TASKS.md.fields, h.p, S.params.md); renderTask(); }
+        if (h.t === S.task && h.p) { sanitize(TASKS[h.t].fields, h.p, S.params[h.t]); renderTask(); }
       } else await loadIntro(fresh);
     } catch (e) {
       $("gate").hidden = false; $("start").hidden = true;
@@ -1291,7 +1434,8 @@
     }
   }
 
-  document.addEventListener("scroll", () => { if (scrollY) scrollTo(0, 0); });
+  // the desktop layout clips the page; focus must not scroll it (the stacked phone layout scrolls)
+  document.addEventListener("scroll", () => { if (scrollY && getComputedStyle(document.documentElement).overflow === "clip") scrollTo(0, 0); });
   wire();
   site.ready.then(() => { document.querySelector("#ed code").tabIndex = -1; });
   renderTask();

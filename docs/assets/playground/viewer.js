@@ -102,7 +102,7 @@ const NONMETAL = new Set([1, 2, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18, 32, 33, 3
 const NOOP = ['setFrames', 'appendFrame', 'replaceLast', 'setFrame', 'clear', 'onFrame', 'setStyle', 'showForces', 'showCell', 'resetView', 'setDark', 'setAutoRotate', 'setOrthographic', 'play', 'pause', 'setFps', 'setLoop'];
 
 export function createViewer(host, opts = {}) {
-  const { controls = true } = opts;
+  const { controls = true, onEdit, canEdit } = opts;
   if (!document.getElementById('mv-css')) { const s = document.createElement('style'); s.id = 'mv-css'; s.textContent = CSS; document.head.append(s); }
   host.classList.add('mv');
   const canvas = document.createElement('canvas');
@@ -294,6 +294,10 @@ export function createViewer(host, opts = {}) {
       }
       for (let i = 0; i < n; i++) (sel.includes(i) ? Sv : Pv).push(P[3 * i], P[3 * i + 1], P[3 * i + 2], -1, ...(sel.includes(i) ? ACC : vis(col(Z[i]))), 1);
     }
+    for (let k = 1; k < sel.length && sel.length <= 4; k++) { // measurement chain a-b-c-d
+      const a = sel[k - 1], b = sel[k];
+      if (a < n && b < n) Lv.push(P[3 * a], P[3 * a + 1], P[3 * a + 2], -1, ...ACC, 1, P[3 * b], P[3 * b + 1], P[3 * b + 2], -1, ...ACC, 1);
+    }
     if (cl) {
       const edge = mixc(ink, bg, 0.6), axc = (isDark ? AXD : AXL).map((c) => mixc(c, bg, 0.25)), cor = (a, b, c) => [0, 1, 2].map((q) => a * cl[q] + b * cl[3 + q] + c * cl[6 + q]);
       for (let m = 1; m < 8; m++) for (let k = 0; k < 3; k++) {
@@ -340,7 +344,7 @@ export function createViewer(host, opts = {}) {
     C = lo.map((x, k) => (x + hi[k]) / 2); Rs = 1.5;
     for (const p of pts) Rs = Math.max(Rs, Math.hypot(p[0] - C[0], p[1] - C[1], p[2] - C[2]) + 1);
     const asp = canvas.clientWidth / Math.max(1, canvas.clientHeight);
-    D = Rs / (Math.sin(FOV / 2) * Math.min(1, asp || 1)) * 0.9; fscale = 0;
+    D = Rs * 1.05 * Math.hypot(1, 1 / (Math.tan(FOV / 2) * Math.min(1, asp || 1))); fscale = 0;
   }
   function resetView() { glide = 0; R = defaultR(); touched = false; fit(); built = false; draw(); return api; }
 
@@ -357,8 +361,17 @@ export function createViewer(host, opts = {}) {
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rbC);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rbD);
   }
+  // radius around the view centre that holds the atoms and cell corners
+  function reach() {
+    const f = frames[cur]; if (!f) return Rs;
+    const P = f.positions, n = f.numbers.length, cl = cell && cellOf(f); let m = 0;
+    const far = (x, y, z) => { m = Math.max(m, (x - C[0]) ** 2 + (y - C[1]) ** 2 + (z - C[2]) ** 2); };
+    for (let i = 0; i < n; i++) far(P[3 * i], P[3 * i + 1], P[3 * i + 2]);
+    if (cl) for (let k = 0; k < 8; k++) far(...[0, 1, 2].map((c) => (k & 1 ? cl[c] : 0) + (k & 2 ? cl[3 + c] : 0) + (k & 4 ? cl[6 + c] : 0)));
+    return Math.max(Rs, Math.sqrt(m) + 3);
+  }
   const proj = () => {
-    const asp = cw / ch, n = Math.max(0.02 * D, D - 2.5 * Rs), fr = D + 4 * Rs, t = Math.tan(FOV / 2), P = new Float32Array(16);
+    const Rc = reach(), asp = cw / ch, n = Math.max(0.02 * D, D - 1.1 * Rc), fr = D + 1.1 * Rc, t = Math.tan(FOV / 2), P = new Float32Array(16);
     if (ortho) { const hh = D * t; P[0] = 1 / (hh * asp); P[5] = 1 / hh; P[10] = -2 / (fr - n); P[14] = -(fr + n) / (fr - n); P[15] = 1; }
     else { P[0] = 1 / (t * asp); P[5] = 1 / t; P[10] = (fr + n) / (n - fr); P[11] = -1; P[14] = 2 * fr * n / (n - fr); }
     return P;
@@ -411,10 +424,18 @@ export function createViewer(host, opts = {}) {
     }
     return best;
   }
+  // signed dihedral a-b-c-d in degrees (IUPAC), NaN when b-c or a-b-c / b-c-d are collinear; no minimum image
+  function dihedral(a, b, c, d) {
+    const s = (u, w) => [w[0] - u[0], w[1] - u[1], w[2] - u[2]], X = (u, w) => [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]], dot = (u, w) => u[0] * w[0] + u[1] * w[1] + u[2] * w[2];
+    const b1 = s(a, b), b2 = s(b, c), b3 = s(c, d), n1 = X(b1, b2), n2 = X(b2, b3), l = Math.hypot(...b2);
+    if (Math.hypot(...n1) < 1e-6 * l * Math.hypot(...b1) || Math.hypot(...n2) < 1e-6 * l * Math.hypot(...b3) || !l) return NaN;
+    return Math.atan2(l * dot(b1, n2), dot(n1, n2)) * 180 / Math.PI;
+  }
   function measureNow() {
-    const f = frames[cur]; if (!f || sel.length < 2 || sel.length > 3 || sel.some((i) => i >= f.numbers.length)) return null;
+    const f = frames[cur]; if (!f || sel.length < 2 || sel.length > 4 || sel.some((i) => i >= f.numbers.length)) return null;
     const p = sel.map(pos), v = (a, b) => [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     if (sel.length === 2) return { atoms: sel.slice(), kind: 'distance', value: Math.hypot(...v(p[0], p[1])) };
+    if (sel.length === 4) return { atoms: sel.slice(), kind: 'dihedral', value: dihedral(...p) };
     const x = v(p[1], p[0]), y = v(p[1], p[2]);
     return { atoms: sel.slice(), kind: 'angle', value: Math.acos(Math.max(-1, Math.min(1, (x[0] * y[0] + x[1] * y[1] + x[2] * y[2]) / Math.hypot(...x) / Math.hypot(...y)))) * 180 / Math.PI };
   }
@@ -429,8 +450,8 @@ export function createViewer(host, opts = {}) {
       e.style.display = 'block'; e.style.left = q[0] + 'px'; e.style.top = q[1] + 'px';
     });
     const m = measureNow(); if (!m) { lab.style.display = 'none'; return; }
-    const p = m.kind === 'distance' ? pos(m.atoms[0]).map((x, k) => (x + pos(m.atoms[1])[k]) / 2) : pos(m.atoms[1]), q = project(p);
-    lab.textContent = m.kind === 'distance' ? m.value.toFixed(3) + ' Å' : m.value.toFixed(1) + '°';
+    const p = m.kind === 'distance' ? pos(m.atoms[0]).map((x, k) => (x + pos(m.atoms[1])[k]) / 2) : m.kind === 'dihedral' ? pos(m.atoms[1]).map((x, k) => (x + pos(m.atoms[2])[k]) / 2) : pos(m.atoms[1]), q = project(p);
+    lab.textContent = m.kind === 'distance' ? m.value.toFixed(3) + ' Å' : Number.isNaN(m.value) ? 'undefined' : m.value.toFixed(1) + '°';
     lab.style.display = 'block'; lab.style.left = q[0] + 'px'; lab.style.top = q[1] + 'px';
   }
   const emitSel = () => { built = false; draw(); };
@@ -444,7 +465,14 @@ export function createViewer(host, opts = {}) {
   let spin = 0;
   function spinTick() { if (!spin) return; R = mul(rotY(0.004), R); draw(); requestAnimationFrame(spinTick); }
   function setAutoRotate(b) { const was = spin; spin = b ? 1 : 0; if (spin && !was) requestAnimationFrame(spinTick); return api; }
-  let vel = [0, 0], velT = 0, glide = 0;
+  let vel = [0, 0], velT = 0, glide = 0, dragEdit = false, edited = false;
+  function moveSel(dx, dy) { // rigid move of the selection in the screen plane, at its mean depth
+    const P = frames[cur].positions, c = [0, 0, 0];
+    for (const i of sel) { const q = pos(i); for (let k = 0; k < 3; k++) c[k] += q[k] / sel.length; }
+    const depth = ortho ? D : -toView(c)[2], k = 2 * depth * Math.tan(FOV / 2) / canvas.clientHeight, a = dx * k, b = -dy * k;
+    for (const i of sel) for (let m = 0; m < 3; m++) P[3 * i + m] += R[m] * a + R[3 + m] * b;
+    edited = true; built = false; draw();
+  }
   function glideTick(t0) {
     const id = ++glide, tStart = t0;
     const tick = (now) => {
@@ -463,6 +491,8 @@ export function createViewer(host, opts = {}) {
   canvas.addEventListener('pointerdown', (e) => {
     canvas.setPointerCapture(e.pointerId); canvas.focus({ preventScroll: true });
     tip.style.display = 'none'; glide = 0; vel = [0, 0]; velT = 0; ptrs.set(e.pointerId, [e.clientX, e.clientY]); if (ptrs.size === 1) moved = 0; else moved = 99;
+    dragEdit = ptrs.size === 1 && e.pointerType === 'mouse' && (e.button === 0 || e.button === 2 && e.ctrlKey) && (e.ctrlKey || e.metaKey || e.altKey) && sel.length > 0 && !!onEdit && (!canEdit || canEdit());
+    if (dragEdit) { pause(); follow = false; frames[cur] = { ...frames[cur], positions: Float64Array.from(frames[cur].positions) }; }
   });
   canvas.addEventListener('pointermove', (e) => {
     const old = ptrs.get(e.pointerId);
@@ -470,7 +500,8 @@ export function createViewer(host, opts = {}) {
     const nw = [e.clientX, e.clientY];
     if (ptrs.size === 1) {
       const dx = nw[0] - old[0], dy = nw[1] - old[1]; moved += Math.abs(dx) + Math.abs(dy);
-      if (e.buttons & 2 || e.shiftKey || e.buttons & 4) panBy(dx, dy); else { rotBy(dx, dy); const t = performance.now(), dt = Math.max(8, t - (velT || t - 16)); vel = [0.6 * vel[0] + 0.4 * dx / dt, 0.6 * vel[1] + 0.4 * dy / dt]; velT = t; }
+      if (dragEdit) moveSel(dx, dy);
+      else if (e.buttons & 2 || e.shiftKey || e.buttons & 4) panBy(dx, dy); else { rotBy(dx, dy); const t = performance.now(), dt = Math.max(8, t - (velT || t - 16)); vel = [0.6 * vel[0] + 0.4 * dx / dt, 0.6 * vel[1] + 0.4 * dy / dt]; velT = t; }
       tip.style.display = 'none';
     } else if (ptrs.size === 2) {
       const other = [...ptrs].find(([id]) => id !== e.pointerId)[1], d0 = Math.hypot(old[0] - other[0], old[1] - other[1]), d1 = Math.hypot(nw[0] - other[0], nw[1] - other[1]);
@@ -480,6 +511,7 @@ export function createViewer(host, opts = {}) {
   });
   const up = (e) => {
     if (!ptrs.delete(e.pointerId)) return;
+    if (!ptrs.size && dragEdit) { dragEdit = false; if (edited) { edited = false; onEdit(Array.from(frames[cur].positions)); } return; }
     if (!ptrs.size && moved >= 5 && e.type === 'pointerup' && performance.now() - velT < 80 && Math.hypot(...vel) > 0.08) { glideTick(performance.now()); }
     velT = 0;
     if (moved < 5 && e.type === 'pointerup' && !ptrs.size) {
@@ -490,7 +522,8 @@ export function createViewer(host, opts = {}) {
   };
   canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up);
   canvas.addEventListener('pointerleave', () => { tip.style.display = 'none'; });
-  canvas.addEventListener('wheel', (e) => { e.preventDefault(); glide = 0; zoomBy(Math.exp(Math.max(-100, Math.min(100, e.deltaY)) * 0.0012)); }, { passive: false });
+  const stacked = matchMedia('(max-width: 960px)');   // the page scrolls there: zoom needs Ctrl (trackpad pinch sends it)
+  canvas.addEventListener('wheel', (e) => { if (stacked.matches && !e.ctrlKey) return; e.preventDefault(); glide = 0; zoomBy(Math.exp(Math.max(-100, Math.min(100, e.deltaY)) * 0.0012)); }, { passive: false });
   canvas.addEventListener('dblclick', () => resetView());
   canvas.addEventListener('keydown', (e) => {
     const k = { r: () => resetView(), o: () => setOrthographic(!ortho), ' ': () => (playing ? pause() : play()), ArrowLeft: () => setFrame(cur - 1), ArrowRight: () => setFrame(cur + 1) }[e.key];
@@ -525,7 +558,7 @@ export function createViewer(host, opts = {}) {
     cur = Math.max(0, Math.min(frames.length - 1, i)); built = false; sel = sel.filter((k) => frames[cur] && k < frames[cur].numbers.length);
     sync(); draw(); frameCbs.forEach((cb) => cb(cur));
   }
-  function setFrames(fs) { frames = Array.from(fs); sel = []; cur = 0; touched = false; follow = frames.length <= 1; fit(); show(0); return Promise.resolve(); }
+  function setFrames(fs, keep) { frames = Array.from(fs); if (!keep) { sel = []; touched = false; fit(); } cur = 0; follow = frames.length <= 1; show(0); return Promise.resolve(); }
   function appendFrame(f) {
     frames.push(f); if (frames.length === 1) { fit(); follow = true; }
     if (follow) show(frames.length - 1); else sync();
@@ -544,6 +577,8 @@ export function createViewer(host, opts = {}) {
   function setDark(b) { if (b !== undefined) opts.dark = b; readTheme(); draw(); return api; }
   const api = {
     setFrames, appendFrame, replaceLast, setFrame, clear, play, pause, setStyle, resetView, setDark, setAutoRotate, setOrthographic,
+    project: (i) => project(Array.isArray(i) ? i : pos(i)), positions: () => Array.from(frames[cur].positions),
+    snapshot: () => new Promise((res) => { render(); canvas.toBlob(res, 'image/png'); }),
     setFps(f) { fps = f; if (playing) { pause(); play(); } return api; },
     setLoop(b) { loop = !!b; return api; },
     showForces(b) { forces = !!b; built = false; draw(); return api; },

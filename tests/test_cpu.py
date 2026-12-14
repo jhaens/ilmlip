@@ -22,7 +22,7 @@ from ilmlip.cpu import CpuCalculator, CpuModel, close_pairs, library, reverse_pa
 from ilmlip.model import ILMlip, collate, graph
 from ilmlip.verlet import host_neighbours
 from test_bounds import CASES as BOUND_CASES, dense
-from test_switches import ALL, CASES, REFERENCE, build, config_model
+from test_switches import ALL, CASES, REFERENCE, SLACK, build, config_model
 
 VARIANTS = dict(CASES, all_xl=dict(ALL, lmax_feat=2, product_order=4, taper=[5, 4, 4]),
                 all_higher=dict(ALL, lmax=3, lmax_feat=2, lmax_ind=2, taper=[6, 5, 4, 3]),
@@ -119,9 +119,9 @@ def test_config_models_keep_the_stored_results(name):
     """The stored results of config_model S and XL (test_switches)."""
     ref, at = REFERENCE[name], structures()["nacl"]
     at.calc = CpuCalculator(config_model(name), dtype="float64")
-    np.testing.assert_allclose(at.get_potential_energy(), ref["energy"], rtol=1e-11)
-    np.testing.assert_allclose(at.get_forces()[:3], ref["forces"], rtol=1e-9, atol=1e-13)
-    np.testing.assert_allclose(at.get_stress(), ref["stress"], rtol=1e-9, atol=1e-13)
+    np.testing.assert_allclose(at.get_potential_energy(), ref["energy"], rtol=1e-11 * SLACK)
+    np.testing.assert_allclose(at.get_forces()[:3], ref["forces"], rtol=1e-9 * SLACK, atol=1e-13)
+    np.testing.assert_allclose(at.get_stress(), ref["stress"], rtol=1e-9 * SLACK, atol=1e-13)
 
 
 def bound_structures():

@@ -147,11 +147,10 @@ def test_prefilled_lattice_builds_the_same(surface):
             assert np.array_equal(plain.cell.array, filled.cell.array) and np.array_equal(plain.positions, filled.positions), el
 
 
-def test_exports_hold_the_trained_elements_only():
+def test_exports_hold_the_trained_elements_only(tmp_path):
     import json
     import struct
     import sys
-    import tempfile
     import torch
     from ilmlip import pretrained
     sys.path.insert(0, str(PY.parents[2] / "wasm"))
@@ -177,5 +176,70 @@ def test_exports_hold_the_trained_elements_only():
         head = json.loads(raw[4:4 + struct.unpack("<I", raw[:4])[0]])
         assert [em.chemical_symbols[z] for z in head["species"]] == m["elements"]
     for name in ("OAM-XS-omat", "OMOL-XS"):
-        got = em.export(name, tempfile.mkdtemp(), elements=["H", "Cu", "Fm", "Po"])["head"]
+        got = em.export(name, str(tmp_path / name), elements=["H", "Cu", "Fm", "Po"])["head"]
         assert [em.chemical_symbols[z] for z in got["species"]] == [s for s in ("H", "Cu") if s in ck[name]]
+
+
+def run_template(task, atoms, params=None):
+    """Run a task template outside the browser with the runner's functions replaced by recorders."""
+    import numpy as np
+    from ase.calculators.emt import EMT
+    phonons, elastic = load("phonons"), load("elastic")
+    got = {}
+
+    def report_phonons(ph, kpath, mesh=(12, 12, 12), sigma=0.1):
+        got["ph"] = ph.analyse(kpath, mesh, sigma)
+
+    def report_elastic(C, stress0=None, unconverged=0):
+        got["C"], got["el"] = np.array(C), elastic.analyse(C, stress0, unconverged)
+
+    atoms = atoms.copy()
+    calc = EMT()
+    exec(tasks.template(task, params), {"atoms": atoms, "calc": calc, "emit": lambda *a, **k: None, "Phonons": phonons.Phonons, "primitive_cell": phonons.primitive_cell,
+                                       "report_phonons": report_phonons, "report_elastic": report_elastic})
+    return got
+
+
+def test_phonons_cu():
+    import numpy as np
+    from ase.calculators.emt import EMT
+    from ase.phonons import Phonons as AsePhonons
+    import tempfile
+    from ase.units import _hplanck, _e
+    got = run_template("phonons", bulk("Cu"), {"supercell": 4, "mesh": 8})["ph"]
+    bands = np.array(got["bands"])
+    assert abs(bands).max() < 9 and bands.min() > -0.05 and not got["notes"]
+    assert got["labels"][0] == "Γ" and abs(bands[:3, 0]).max() < 1e-3          # acoustic modes vanish at Gamma
+    x = np.array(got["dos"]["f"])
+    assert abs(np.sum(got["dos"]["g"]) * (x[1] - x[0]) - 1) < 1e-3
+    # the finite-displacement result equals ase.phonons at a wave vector commensurate with the supercell
+    cu = bulk("Cu")
+    cu.calc = EMT()
+    from ase.optimize import BFGS
+    from ase.filters import FrechetCellFilter
+    BFGS(FrechetCellFilter(cu), logfile=None).run(fmax=1e-3)
+    ph = load("phonons").Phonons(cu, (4, 4, 4), 0.01)
+    for _ in ph.irun(EMT()):
+        pass
+    kpt = np.array([[0.5, 0, 0.5]])
+    with tempfile.TemporaryDirectory() as d:
+        ref = AsePhonons(cu, EMT(), supercell=(4, 4, 4), delta=0.01, name=d + "/ph")
+        ref.run()
+        ref.read(acoustic=True)
+        thz = ref.band_structure(kpt)[0] / (_hplanck / _e * 1e12)
+        ref.clean()
+    assert np.allclose(np.sort(thz), ph.frequencies(ph.q(kpt))[0], atol=1e-3)
+
+
+def test_phonons_atom_limit():
+    with pytest.raises(AssertionError, match="too large"):
+        run_template("phonons", bulk("Cu", cubic=True).repeat(3), {"supercell": 3, "relax": False, "primitive": False})
+
+
+def test_elastic_cu():
+    import numpy as np
+    got = run_template("elastic", bulk("Cu"))
+    c = got["el"]["cubic"]
+    assert 150 < c["C11"] < 200 and 90 < c["C12"] < 140 and 70 < c["C44"] < 110 and got["el"]["stable"]
+    assert abs(got["el"]["B"] - (c["C11"] + 2 * c["C12"]) / 3) < 0.5 and all(c["born"])
+    assert np.allclose(got["C"], got["C"].T, atol=0.5)

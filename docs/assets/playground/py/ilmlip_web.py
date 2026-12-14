@@ -162,6 +162,8 @@ class IlmlipWebCalculator(Calculator):
 
     def _build_native(self, atoms, mu, cell, pbc, pos, cutoff, t0):
         d_min, key = self.engine.build_list(pos, mu, cell, pbc, self.pair_rcut, cutoff + self.skin, self.skin)
+        if not d_min >= 0:
+            return False            # a distance cannot be negative or NaN: the wasm list is unusable
         if d_min < MIN_DISTANCE:
             raise ValueError(f"two atoms {d_min:.3g} A apart (below {MIN_DISTANCE} A): "
                              "coincident or overlapping atoms")
@@ -171,6 +173,7 @@ class IlmlipWebCalculator(Calculator):
                         cur=cell.copy(), reach=cutoff + self.skin, mu=mu.astype(np.int32),
                         stress=self.model_stress and vol > 0 and bool(pbc.any()))
         self.build_ms = 1e3 * (time.perf_counter() - t0)
+        return True
 
     def _build(self, atoms, mu):
         t0 = time.perf_counter()
@@ -179,8 +182,8 @@ class IlmlipWebCalculator(Calculator):
         pos = atoms.positions
         rc = self.pair_rcut
         cutoff = self.rcut if rc is None else float(rc[np.ix_(np.unique(mu), np.unique(mu))].max())
-        if self._native():
-            return self._build_native(atoms, mu, cell, pbc, pos, cutoff, t0)
+        if self._native() and self._build_native(atoms, mu, cell, pbc, pos, cutoff, t0):
+            return
         i, j, S, d = primitive_neighbor_list("ijSd", pbc, cell, pos, cutoff + self.skin, self_interaction=False)
         if rc is not None:
             keep = d < rc[mu[i], mu[j]] + self.skin

@@ -1,6 +1,7 @@
 // SVG plots with automatic scaling; colours come from the .pl-* CSS rules.
 window.ilmlipPlots = (() => {
   const NS = "http://www.w3.org/2000/svg";
+  const lo = (a, s = Infinity) => a.reduce((m, v) => (v < m ? v : m), s), hi = (a, s = -Infinity) => a.reduce((m, v) => (v > m ? v : m), s);
   const W = 340, H = 156, L = 54, R = 10, T = 8, B = 38;
 
   function nice(lo, hi, n = 4) {
@@ -106,10 +107,10 @@ window.ilmlipPlots = (() => {
     container.append(svg);
     const H2 = 120, B2 = 34;
     const xv = lines.map((l) => l.x).concat(curve ? curve.x : []);
-    const xr = nice(Math.min(0, ...xv), Math.max(...xv, 1), 4);
+    const xr = nice(lo(xv, 0), hi(xv, 1), 4);
     const sx = (x) => L - 30 + ((x - xr.lo) / (xr.hi - xr.lo)) * (W - L + 30 - R);
-    const ymax = Math.max(...lines.map((l) => l.y ?? 1), 1e-12);
-    const cmax = curve ? Math.max(...curve.y, 1e-12) : 1;
+    const ymax = hi(lines.map((l) => l.y ?? 1), 1e-12);
+    const cmax = curve ? hi(curve.y, 1e-12) : 1;
     const sy = (y) => H2 - B2 - y * (H2 - B2 - T);
     const grid = el("g", { class: "pl-grid" }, svg);
     el("line", { x1: L - 30, x2: W - R, y1: H2 - B2, y2: H2 - B2 }, grid);
@@ -140,7 +141,7 @@ window.ilmlipPlots = (() => {
     box.append(cap, svg);
     container.append(box);
     const all = v.concat(curve ? curve.v : [], v0 != null ? [v0] : []), ally = e.concat(curve ? curve.e : []);
-    const xr = nice(Math.min(...all), Math.max(...all), 4), yr = nice(Math.min(...ally), Math.max(...ally), 3);
+    const xr = nice(lo(all), hi(all), 4), yr = nice(lo(ally), hi(ally), 3);
     const h = H + 10;
     const sx = (x) => L + ((x - xr.lo) / (xr.hi - xr.lo)) * (W - L - R), sy = (y) => h - B - ((y - yr.lo) / (yr.hi - yr.lo)) * (h - B - T);
     const grid = el("g", { class: "pl-grid" }, svg);
@@ -184,5 +185,32 @@ window.ilmlipPlots = (() => {
     };
   }
 
-  return { create, spectrum, eos };
+  // Phonon bands along a path with labelled points, and the density of states beside them on the same frequency axis;
+  // {x, bands: [branch][k], special, labels, dos: {f, g}}
+  function bands(container, { x, bands, special, labels, dos }) {
+    const BW = 232, DW = 88, GAP = 8, h = 220, B2 = 30, TOT = L + BW + GAP + DW + R;
+    const svg = el("svg", { viewBox: `0 0 ${TOT} ${h}`, role: "img", "aria-label": "Phonon band structure and density of states" });
+    container.append(svg);
+    const flat = bands.flat(), yr = nice(lo(flat, 0), hi(flat), 5);
+    const sy = (f) => h - B2 - ((f - yr.lo) / (yr.hi - yr.lo)) * (h - B2 - T);
+    const xmax = x[x.length - 1] || 1, sx = (v) => L + (v / xmax) * BW;
+    const grid = el("g", { class: "pl-grid" }, svg);
+    for (const t of yr.ticks) {
+      el("line", { x1: L, x2: L + BW + GAP + DW, y1: sy(t), y2: sy(t) }, grid);
+      el("text", { x: L - 6, y: sy(t) + 3.5, "text-anchor": "end" }, grid).textContent = fmt(t, yr.step);
+    }
+    el("text", { x: 12, y: (h - B2 + T) / 2, "text-anchor": "middle", class: "pl-lab", transform: `rotate(-90 12 ${(h - B2 + T) / 2})` }, grid).textContent = "frequency (THz)";
+    special.forEach((v, i) => {
+      el("line", { x1: sx(v), x2: sx(v), y1: T, y2: h - B2 }, grid).setAttribute("stroke-dasharray", "2 3");
+      el("text", { x: sx(v), y: h - B2 + 14, "text-anchor": "middle" }, grid).textContent = labels[i];
+    });
+    for (const b of bands) el("polyline", { class: "pl-branch", points: x.map((v, i) => `${sx(v).toFixed(1)},${sy(b[i]).toFixed(1)}`).join(" ") }, svg);
+    const gmax = hi(dos.g, 1e-12), x0 = L + BW + GAP;
+    const pts = dos.f.map((f, i) => `${(x0 + (dos.g[i] / gmax) * DW).toFixed(1)},${sy(f).toFixed(1)}`);
+    el("polygon", { class: "pl-fill", points: `${x0},${sy(dos.f[0])} ${pts.join(" ")} ${x0},${sy(dos.f[dos.f.length - 1])}` }, svg);
+    el("text", { x: x0 + DW / 2, y: h - B2 + 14, "text-anchor": "middle" }, grid).textContent = "DOS";
+    return { remove() { svg.remove(); } };
+  }
+
+  return { create, spectrum, eos, bands };
 })();

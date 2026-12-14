@@ -44,6 +44,23 @@ function waterDroplet(r = 9, d = 3.2, vac = 6) {
   return extxyz(atoms.map(([s, x, y, z]) => [s, x + L / 2, y + L / 2, z + L / 2]), [L, L, L], "F F F");
 }
 
+// primitive fcc cell with one atom
+function fccPrimitive(sym, a) {
+  const h = a / 2, v = [[0, h, h], [h, 0, h], [h, h, 0]];
+  return `1\nLattice="${v.flat().join(" ")}" Properties=species:S:1:pos:R:3 pbc="T T T"\n${sym} 0 0 0\n`;
+}
+
+// Al(100) slab, bottom two layers fixed, adatom near the hollow site
+function al100Hop(a = 4.05, n = 3) {
+  const d = a / Math.SQRT2, atoms = [];
+  for (let k = 0; k < 3; k++) for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+    atoms.push(["Al", (i + (k % 2) / 2) * d, (j + (k % 2) / 2) * d, k * a / 2, k < 2 ? "F" : "T"]);
+  }
+  atoms.push(["Al", 0.8 * d, 0.5 * d, a + 1.8, "T"]);
+  const head = `Lattice="${n * d} 0 0 0 ${n * d} 0 0 0 20" Properties=species:S:1:pos:R:3:move_mask:L:1 pbc="T T F"`;
+  return [`${atoms.length}`, head, ...atoms.map(([s, x, y, z, m]) => `${s} ${x.toFixed(4)} ${y.toFixed(4)} ${z.toFixed(4)} ${m}`)].join("\n") + "\n";
+}
+
 export const EXAMPLES = [
   {
     id: "pb-nanoparticle", title: "Melting lead nanoparticle", model: "OAM-XS-omat",
@@ -64,6 +81,27 @@ export const EXAMPLES = [
     caption: "A free-standing graphene sheet at 300 K. Look at it edge-on: it is never flat.",
     build: () => graphene(14, 8),
     md: { ensemble: "bussi", temperature: 300, timestep: 1, steps: 400, every: 8 },
+    view: { style: "ball-stick" },
+  },
+  {
+    id: "cu-phonons", title: "Phonons of copper", model: "OAM-XS-omat", task: "phonons",
+    caption: "Phonon bands of fcc copper along the standard path, with the density of states. Acoustic branches start at zero at the zone centre.",
+    build: () => fccPrimitive("Cu", 3.61),
+    params: { relax: true, supercell: 4, delta: 0.01, mesh: 12 },
+    view: { style: "ball-stick" },
+  },
+  {
+    id: "al-elastic", title: "Elastic constants of aluminium", model: "OAM-XS-omat", task: "elastic",
+    caption: "C11, C12 and C44 of fcc aluminium from the stress at small strains, with the bulk and shear moduli and the stability check.",
+    build: () => fccPrimitive("Al", 4.05),
+    params: { relax: true, strain: 0.5 },
+    view: { style: "ball-stick" },
+  },
+  {
+    id: "al-adatom-hop", title: "Adatom hop on Al(100)", model: "OAM-XS-omat", task: "saddle",
+    caption: "An aluminium adatom between two hollow sites of Al(100). The dimer method climbs to the bridge-site saddle point, which has one imaginary mode along the hop.",
+    build: () => al100Hop(),
+    params: { displace: "27", displacement: 0.1, fmax: 0.02, steps: 300, check: true },
     view: { style: "ball-stick" },
   },
 ];
