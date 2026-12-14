@@ -1,6 +1,7 @@
 """Architecture switches (taper, ranks, per-pair weights, charge/spin fold): invariance, derivatives, exact folds, checkpoint loading."""
 import inspect
 import json
+import platform
 
 import numpy as np
 import pytest
@@ -61,6 +62,10 @@ def spy(m):
     return seen
 
 
+# the stored values come from x86; the float32 weight init rounds differently on other CPUs (~1e-7)
+SLACK = 1 if platform.machine().lower() in ("x86_64", "amd64") else 10**5
+
+
 # stored NaCl energy, first three forces and stress of config_model S and XL
 REFERENCE = json.loads('{"S": {"energy": 0.39635121962562736, "forces": [[-0.02087923580198407, 0.024192246050485137, 0.05394517802740526], [0.0038041104566188273, -0.07644249224656918, 0.01733901755613732], [0.08652925082724222, 0.061141457332811774, -0.06317441976965055]], "fsum": 0.8671452004784066, "stress": [-0.014581654035790958, -0.01476903049894033, -0.015129618448481902, 0.0001055260959859581, -0.00018769530471904938, -0.00023661666690712443], "n": 20279}, "XL": {"energy": 1.950654176332779, "forces": [[0.23083591214703955, -0.15350586032528374, 1.2687217308941319], [-0.06528523262678923, -0.28409108149635387, 0.5334292784661762], [1.4779336256318292, 0.432944897343725, -1.4967316250625735]], "fsum": 15.438793217918345, "stress": [-0.0016303311757634598, 0.00400768898025293, 0.0014863875530592948, 0.0011181617183662533, -0.0014385178934191447, -0.0036323266377769553], "n": 238095}}')
 
@@ -88,10 +93,10 @@ def test_stored_results_of_the_config_models(name):
     m = config_model(name)
     ref, out = REFERENCE[name], evaluate(m, structures()["nacl"], stress=True)
     assert m.n_parameters() == ref["n"]
-    np.testing.assert_allclose(out["energy"][0], ref["energy"], rtol=1e-11)
-    np.testing.assert_allclose(out["forces"][:3], ref["forces"], rtol=1e-10, atol=1e-13)
-    np.testing.assert_allclose(out["stress"][0], ref["stress"], rtol=1e-10, atol=1e-13)
-    assert abs(np.abs(out["forces"]).sum() - ref["fsum"]) < 1e-11 * ref["fsum"]
+    np.testing.assert_allclose(out["energy"][0], ref["energy"], rtol=1e-11 * SLACK)
+    np.testing.assert_allclose(out["forces"][:3], ref["forces"], rtol=1e-10 * SLACK, atol=1e-13)
+    np.testing.assert_allclose(out["stress"][0], ref["stress"], rtol=1e-10 * SLACK, atol=1e-13)
+    assert abs(np.abs(out["forces"]).sum() - ref["fsum"]) < 1e-11 * SLACK * ref["fsum"]
 
 
 @pytest.mark.parametrize("case", [*CASES, "tiny"])

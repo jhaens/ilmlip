@@ -1,7 +1,12 @@
 """Templates: readable ASE code per task. template(task, params) returns the source; it runs with
-atoms, calc, images, make_calc, emit, report_vibrations and report_eos."""
+atoms, calc, images, make_calc, emit, report_vibrations, report_eos, report_phonons, report_elastic,
+report_saddle and Phonons."""
 
+import ast
+import json
 import math
+import re
+from pathlib import Path
 
 DOCS = "https://docs.ase-lib.org/ase/"
 
@@ -59,19 +64,21 @@ def relax(p):
     fmax, steps = _num(p, "fmax", 0.05, 1e-6, 100), _int(p, "steps", 200, 1, 100000)
     cell = bool(p.get("cell", False))
     head = "import numpy as np\nfrom ase.filters import FrechetCellFilter\n" if cell else ""
+    guard = ('assert atoms.cell.rank == 3 and atoms.cell.volume > 0, "cell relaxation needs a cell: add vacuum"\n'
+             "if not atoms.pbc.any():\n    atoms.pbc = True        # the vacuum box is the cell\n") if cell else ""
     target = "FrechetCellFilter(atoms)" if cell else "atoms"
     # the cell filter's forces include the stress: that is what fmax is compared with
     shown = "fmax=float(np.sqrt((target.get_forces() ** 2).sum(1).max())), " if cell else ""
     setup = f"target = {target}\nopt = {opt}(target)" if cell else f"opt = {opt}(atoms)"
     return f'''# {DOCS}optimize.html
 from {mod} import {opt}
-{head}
+{head}{guard}
 atoms.calc = calc
 {setup}
 opt.attach(lambda: emit(atoms, step=opt.nsteps, {shown}total={steps}), interval=1)
-for _ in opt.irun(fmax={fmax}, steps={steps}):
+for converged in opt.irun(fmax={fmax}, steps={steps}):
     pass
-print("converged" if opt.converged() else "not converged", "after", opt.nsteps, "steps")
+print("converged" if converged else "not converged", "after", opt.nsteps, "steps")
 print(f"energy {{atoms.get_potential_energy():.6f}} eV")
 '''
 
@@ -174,9 +181,9 @@ def vibrations(p):
     first = """# relax first: the frequencies are only meaningful at a minimum
 opt = BFGS(atoms, logfile=None)
 opt.attach(lambda: emit(atoms, step=opt.nsteps, total=200), interval=1)
-for _ in opt.irun(fmax=0.01, steps=200):
+for converged in opt.irun(fmax=0.01, steps=200):
     pass
-print("relaxed" if opt.converged() else "not converged", "after", opt.nsteps, "steps")
+print("relaxed" if converged else "not converged", "after", opt.nsteps, "steps")
 """ if relax else ""
     return f'''# {DOCS}vibrations/vibrations.html
 # Central differences of the forces: the Hessian from 6 N force evaluations.
@@ -233,6 +240,152 @@ report_eos(eos, atoms, pressure)
 '''
 
 
+def _cell_relax(emit_total):
+    return f"""# relax the cell first: the result is only meaningful at a minimum
+target = FrechetCellFilter(atoms)
+opt = BFGS(target, logfile=None)
+opt.attach(lambda: emit(atoms, step=opt.nsteps, total={emit_total}), interval=1)
+for converged in opt.irun(fmax=0.001, steps=200):
+    pass
+print("relaxed" if converged else "not converged", "after", opt.nsteps, "steps")
+"""
+
+
+def phonons(p):
+    n = _int(p, "supercell", 3, 1, 8)
+    delta, mesh = _num(p, "delta", 0.01, 0.001, 0.1), _int(p, "mesh", 12, 4, 30)
+    sigma, points = _num(p, "sigma", 0.1, 0.01, 5), _int(p, "points", 150, 20, 1000)
+    relax = bool(p.get("relax", True))
+    prim = bool(p.get("primitive", True))
+    head = "from ase.filters import FrechetCellFilter\nfrom ase.optimize import BFGS\n" if relax else ""
+    first = _cell_relax(200) if relax else ""
+    reduce = ('n_input = len(atoms)\natoms = primitive_cell(atoms)\n'
+              'print(f"reduced {n_input} -> {len(atoms)} atoms (primitive cell)")\n') if prim else ""
+    return f'''# {DOCS}phonons.html
+# Force constants from central differences in a {n}x{n}x{n} supercell (6 force calls per atom of the cell),
+# then the dynamical matrix along the standard Brillouin-zone path and on a q-mesh for the density of states.
+{head}
+{reduce}atoms.calc = calc
+assert atoms.pbc.any() and atoms.cell.rank > 0, "phonons need a periodic structure (a cell with periodic boundaries)"
+{first}n = [{n} if periodic else 1 for periodic in atoms.pbc]
+assert len(atoms) * n[0] * n[1] * n[2] <= 500, "supercell too large for the browser: use a primitive cell or a smaller supercell"
+ph = Phonons(atoms, n, delta={delta}{", reduced_from=n_input" if prim else ""})
+for k in ph.irun(calc):
+    emit(ph.supercell, store=False, step=k, total=ph.total)
+report_phonons(ph, atoms.cell.bandpath(npoints={points}, pbc=atoms.pbc), mesh=[{mesh} if periodic else 1 for periodic in atoms.pbc], sigma={sigma})
+'''
+
+
+def elastic(p):
+    eps = _num({"s": float(p.get("strain", 0.5)) / 100}, "s", 0.005, 1e-4, 0.05)
+    relax = bool(p.get("relax", True))
+    head = "from ase.filters import FrechetCellFilter\nfrom ase.optimize import BFGS\n" if relax else ""
+    first = _cell_relax(200) if relax else ""
+    return f'''# {DOCS}atoms.html#ase.Atoms.get_stress
+# Stiffness matrix C (GPa, Voigt order xx yy zz yz xz xy): the stress response to +-{eps} strains, 12 stress calls.
+# With more than one atom per cell the atoms relax at every strain.
+import numpy as np
+from ase import units
+from ase.optimize import BFGS
+{head}
+atoms.calc = calc
+assert atoms.pbc.all() and atoms.cell.rank == 3, "elastic constants need a periodic cell in all three directions"
+assert len(atoms) <= 64, "too many atoms for the browser: use a primitive cell"
+try:
+    atoms.get_stress()
+except Exception as e:
+    raise RuntimeError(f"elastic constants need a model with stress ({{type(e).__name__}}: {{e}})") from e
+{first}stress0 = atoms.get_stress() / units.GPa
+cell0, frac = atoms.cell.array.copy(), atoms.get_scaled_positions()
+voigt = ((0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1))
+C = np.zeros((6, 6))
+step = bad = 0
+for j, (a, b) in enumerate(voigt):
+    stress = []
+    for sign in (1, -1):
+        strain = np.zeros((3, 3))
+        strain[a, b] = strain[b, a] = sign * {eps} * (1 if j < 3 else 0.5)
+        atoms.set_cell(cell0 @ (np.eye(3) + strain).T, scale_atoms=False)
+        atoms.set_scaled_positions(frac)
+        if len(atoms) > 1:
+            opt = BFGS(atoms, logfile=None)
+            for converged in opt.irun(fmax=0.001, steps=100):
+                pass
+            bad += not converged
+        stress.append(atoms.get_stress())
+        step += 1
+        emit(atoms, store=False, step=step, total=12)
+    C[:, j] = (stress[0] - stress[1]) / (2 * {eps}) / units.GPa
+report_elastic(C, stress0, bad)
+'''
+
+
+def _indices(text):
+    """Atom indices from "3, 7-9" (empty: none given)."""
+    out = []
+    for part in str(text).replace(" ", "").split(","):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m or (m[2] and int(m[2]) < int(m[1])) or (m[2] and int(m[2]) - int(m[1]) > 100000):
+            raise ValueError("atoms to displace: write indices like 12 or 3, 7-9")
+        out += range(int(m[1]), int(m[2] or m[1]) + 1)
+    return out
+
+
+def saddle(p):
+    disp, fmax, steps = _num(p, "displacement", 0.1, 0.001, 2), _num(p, "fmax", 0.02, 1e-4, 10), _int(p, "steps", 300, 1, 5000)
+    ids = _indices(p.get("displace", ""))
+    pick = repr(ids) if ids else "np.flatnonzero(free).tolist()"
+    check = "True" if p.get("check", True) else "False"
+    return f'''# {DOCS}dimer.html
+# Dimer method: climb from the start structure to the nearest first-order saddle point.
+import numpy as np
+from ase.mep.dimer import DimerControl, MinModeAtoms, MinModeTranslate
+
+rng = np.random.default_rng()
+atoms.calc = calc
+free = np.ones(len(atoms), bool)
+for c in atoms.constraints:
+    free[c.get_indices()] = False
+moved = {pick}
+assert moved and free[moved].all(), "the atoms to displace must exist and not be fixed"
+e0 = atoms.get_potential_energy()
+mode = np.zeros((len(atoms), 3))
+mode[moved] = rng.normal(size=(len(moved), 3))
+mode *= {disp} / np.linalg.norm(mode)   # the first guess of the dimer axis
+control = DimerControl(initial_eigenmode_method="displacement", displacement_method="vector", logfile=None, mask=free.tolist())
+dimer = MinModeAtoms(atoms, control)
+dimer.displace(displacement_vector=mode)
+opt = MinModeTranslate(dimer, logfile=None)
+opt.attach(lambda: emit(atoms, step=opt.nsteps, total={steps}), interval=1)
+for converged in opt.irun(fmax={fmax}, steps={steps}):
+    pass
+print("converged" if converged else "not converged", "after", opt.nsteps, "steps")
+print(f"saddle energy {{atoms.get_potential_energy():.6f}} eV, {{atoms.get_potential_energy() - e0:+.4f}} eV from the start")
+
+eigenvalues = None
+if {check}:
+    # finite-difference Hessian of the free atoms (eV/A^2): a first-order saddle has exactly one negative eigenvalue
+    idx = np.flatnonzero(free)
+    if len(idx) > 100:
+        print("curvature check skipped: more than 100 free atoms")
+    else:
+        x0, delta = atoms.positions.copy(), 0.01
+        hessian = np.zeros((3 * len(idx), 3 * len(idx)))
+        for k, (a, c) in enumerate((a, c) for a in idx for c in range(3)):
+            f = []
+            for sign in (1, -1):
+                atoms.positions[a, c] = x0[a, c] + sign * delta
+                f.append(atoms.get_forces()[idx].ravel().copy())
+            atoms.positions[a, c] = x0[a, c]
+            hessian[k] = (f[1] - f[0]) / (2 * delta)
+        eigenvalues = np.linalg.eigvalsh((hessian + hessian.T) / 2)
+        print(f"{{(eigenvalues < -0.01).sum()}} negative Hessian eigenvalue(s), lowest {{eigenvalues[0]:.3f}} eV/A^2")
+report_saddle(atoms.get_potential_energy() - e0, bool(converged), opt.nsteps, eigenvalues)
+'''
+
+
 def script(_p):
     return '''# Free script: atoms, calc, images, make_calc and emit(atoms, **props) are defined.
 # ASE documentation: https://docs.ase-lib.org/
@@ -241,10 +394,140 @@ print(atoms.get_potential_energy())
 '''
 
 
-TASKS = dict(single=single, relax=relax, md=md, neb=neb, vibrations=vibrations, eos=eos, script=script)
+TASKS = dict(single=single, relax=relax, md=md, neb=neb, vibrations=vibrations, phonons=phonons, elastic=elastic, saddle=saddle, eos=eos, script=script)
 
 
 def template(task, params=None):
     if task not in TASKS:
         raise ValueError(f"unknown task {task!r}")
     return TASKS[task](params or {})
+
+
+def _module_source(name):
+    """A sibling module's code without its docstring, so the export inlines the page's own helpers."""
+    src = (Path(__file__).parent / name).read_text()
+    first = ast.parse(src).body[0]
+    return src if not isinstance(first, ast.Expr) else "\n".join(src.splitlines()[first.end_lineno:]).strip("\n") + "\n"
+
+
+HELPER_MODULES = {"Phonons": "phonons.py", "primitive_cell": "phonons.py", "report_elastic": "elastic.py"}
+
+STUBS = {
+    "emit": "def emit(*args, **kwargs):\n    pass\n",
+    "report_vibrations": '''def report_vibrations(atoms, hessian, sigma=10.0):
+    h = (hessian + hessian.T) / 2
+    m = np.repeat(atoms.get_masses(), 3)
+    w2 = np.linalg.eigvalsh(h / np.sqrt(np.outer(m, m)))
+    to_cm = np.sqrt(units._e / units._amu) * 1e10 / (2 * np.pi * units._c * 100)
+    print("frequencies (cm^-1, negative = imaginary):")
+    print(np.round(np.sign(w2) * np.sqrt(np.abs(w2)) * to_cm, 1))
+''',
+    "report_phonons": '''def report_phonons(ph, kpath, mesh=(12, 12, 12), sigma=0.1):
+    r = ph.analyse(kpath, mesh, sigma)
+    print(f"{r['n_atoms']} atoms, supercell {'x'.join(map(str, r['supercell']))}, "
+          f"frequencies {r['f_min']:.3f} to {r['f_max']:.2f} THz")
+    for note in r["notes"]:
+        print(note)
+    x, bands = np.array(r["x"]), np.array(r["bands"])
+    print("frequencies (THz) at the high-symmetry points:")
+    for s, label in zip(r["special"], r["labels"]):
+        f = bands[:, np.argmin(abs(x - s))]
+        print(f"  {label:>3}: " + " ".join(f"{v:7.3f}" for v in f))
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return
+    fig, (a, b) = plt.subplots(1, 2, sharey=True, figsize=(8, 4), gridspec_kw=dict(width_ratios=[3, 1]))
+    a.plot(x, bands.T, color="C0", lw=1)
+    a.set_xticks(r["special"], r["labels"])
+    a.set_xlim(x[0], x[-1])
+    a.set_ylabel("frequency (THz)")
+    b.plot(r["dos"]["g"], r["dos"]["f"])
+    b.set_xlabel("DOS")
+    fig.tight_layout()
+    fig.savefig("phonons.png", dpi=150)
+    print("saved phonons.png")
+''',
+    "report_elastic": '''def report_elastic(C, stress0=None, unconverged=0):
+    r = analyse(C, stress0, unconverged)
+    print("C (GPa, Voigt order xx yy zz yz xz xy):")
+    print(np.array2string(np.array(r["C"]), precision=1, suppress_small=True))
+    if "cubic" in r:
+        c = r["cubic"]
+        print(f"C11 = {c['C11']:.1f}, C12 = {c['C12']:.1f}, C44 = {c['C44']:.1f} GPa, Zener {c['zener']:.2f}")
+        print("Born stability (C11 > |C12|, C11 + 2 C12 > 0, C44 > 0):", c["born"])
+    print("stable (Born criterion):", r["stable"])
+    if r["stable"]:
+        print(f"B = {r['B']:.1f} GPa, G = {r['G']:.1f} GPa (Voigt-Reuss-Hill), E = {r['E']:.1f} GPa, nu = {r['nu']:.3f}")
+    for note in r["notes"]:
+        print(note)
+''',
+    "report_saddle": '''def report_saddle(energy, converged, steps, eigenvalues=None):
+    print(f"saddle {energy:+.4f} eV from the start, {'converged' if converged else 'not converged'} after {steps} steps")
+''',
+    "report_eos": '''def report_eos(eos, atoms, pressure=None):
+    v0, e0, b = eos.fit()
+    print(f"V0 {v0:.4f} A^3, E0 {e0:.6f} eV, B {b / units.GPa:.2f} GPa")
+''',
+}
+
+
+def _setup(code, model, charge, spin, structures):
+    """Source of the part before the task: structure, calculator and the stand-ins for the page's helpers."""
+    kw = "" if charge is None else f", charge={int(charge)}, spin={int(spin)}"
+    rd = "read(io.StringIO(XYZ), index=\":\", format=\"extxyz\")"
+    out = ["import io", "import numpy as np", "from ase import units", "from ase.io import read"]
+    if model is None:
+        out += ["from ase.calculators.emt import EMT", ""]
+        calc = "calc = EMT()\nmake_calc = EMT"
+        note = "# Demo mode: the page used ASE's EMT stand-in. For a real model, use load_calculator as in the README."
+    else:
+        out += ["from ilmlip import load_calculator", ""]
+        calc = f"make_calc = lambda: load_calculator({json.dumps(model)}{kw})\ncalc = make_calc()"
+        note = None
+    xyz = "".join(structures)
+    out += [f"XYZ = {xyz!r}", f"images = {rd}", "atoms = images[0]", ""]
+    out += ([note] if note else []) + [calc, ""]
+    for name in dict.fromkeys(HELPER_MODULES[k] for k in HELPER_MODULES if k + "(" in code):
+        out += [_module_source(name)]
+    out += [STUBS[k] for k in STUBS if k + "(" in code or k == "emit"]
+    return "\n".join(out)
+
+
+def _pip_line(model, src):
+    deps = (["ilmlip"] if model is not None else []) + ['"ase>=3.29"', "numpy"]
+    if re.search(r"\bscipy\b|ase\.(eos|mep)\b", src):
+        deps.append("scipy")
+    if re.search(r"matplotlib|ase\.(vibrations|spectrum)\b", src):
+        deps.append("matplotlib")
+    return "pip install " + " ".join(deps)
+
+
+def export_script(code, fmt="py", model=None, charge=None, spin=None, structures=(), title="ILMlip run",
+                  image=None, page=None, page_note=None):
+    """The page's run as a standalone ASE script (fmt "py") or notebook JSON (fmt "ipynb"): structures
+    holds the extxyz of the start structure and for NEB also the final one; model None is demo mode.
+    image is a base64 PNG of the viewer and page the Try-it URL that reopens this setup (page_note says what it lacks). The image and the
+    link go into the notebook's first cell, the link also into the .py header."""
+    if fmt not in ("py", "ipynb"):
+        raise ValueError(f"unknown export format {fmt!r}")
+    compile(code, "<export>", "exec")   # edited code with a syntax error fails here, not on the desktop
+    setup = _setup(code, model, charge, spin, structures)
+    pip = _pip_line(model, setup + code)
+    if fmt == "py":
+        link = f"# Open this exact setup in the browser: {page}" + (f" ({page_note})" if page_note else "") + "\n" if page else ""
+        return f"# {title}\n{link}# {pip}\n\n{setup}\n\n{code}"
+    def cell(kind, text):
+        src = text.rstrip("\n").splitlines(keepends=True)
+        c = {"cell_type": kind, "metadata": {}, "source": src}
+        return c if kind == "markdown" else {**c, "execution_count": None, "outputs": []}
+    head = cell("markdown", f"# {title}\n\n" + ("![viewer](attachment:viewer.png)\n\n" if image else "")
+                + (f"Open this exact setup in the browser: [link]({page})" + (f" {page_note}" if page_note else "") + "\n\n" if page else "") + f"    {pip}")
+    if image:
+        head["attachments"] = {"viewer.png": {"image/png": image}}
+    cells = [head, cell("code", setup), cell("code", code)]
+    meta = {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+            "language_info": {"name": "python"}}
+    return json.dumps({"nbformat": 4, "nbformat_minor": 4, "metadata": meta, "cells": cells}, indent=1) + "\n"

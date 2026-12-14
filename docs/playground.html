@@ -136,6 +136,10 @@
           <button type="button" class="btn" data-fmt="poscar">POSCAR</button>
           <button type="button" class="btn" id="share">Copy link</button>
         </div>
+        <p class="dl" role="group" aria-label="Export">Export as
+          <button type="button" class="lnk" id="export-py">py</button>
+          <button type="button" class="lnk" id="export-ipynb">ipynb</button>
+        </p>
         <p class="small" id="share-note" aria-live="polite"></p>
       </section>
 
@@ -148,6 +152,29 @@
         </div>
         <p class="small">Click a mode to animate it in the viewer.</p>
         <div class="row"><button type="button" class="btn" id="vib-back" hidden>Back to the structure</button></div>
+      </section>
+
+      <section class="pn" id="ph" aria-labelledby="h-ph" hidden>
+        <h2 id="h-ph">Phonons</h2>
+        <p class="info" id="ph-sum"></p>
+        <div id="ph-plot"></div>
+        <p class="warn" id="ph-note" hidden></p>
+        <div class="row"><button type="button" class="btn" id="ph-csv">Download CSV</button></div>
+      </section>
+
+      <section class="pn" id="el" aria-labelledby="h-el" hidden>
+        <h2 id="h-el">Elastic constants</h2>
+        <div class="table"><table id="el-matrix"><caption>Stiffness matrix C (GPa), Voigt order xx yy zz yz xz xy</caption><tbody></tbody></table></div>
+        <div class="table"><table id="el-table"><caption class="sr">Moduli and stability</caption><tbody></tbody></table></div>
+        <p class="warn" id="el-note" hidden></p>
+        <div class="row"><button type="button" class="btn" id="el-csv">Download CSV</button></div>
+      </section>
+
+      <section class="pn" id="sa" aria-labelledby="h-sa" hidden>
+        <h2 id="h-sa">Saddle point</h2>
+        <div class="table"><table id="sa-table"><caption class="sr">Result of the dimer search</caption><tbody></tbody></table></div>
+        <p class="warn" id="sa-note" hidden></p>
+        <div class="row"><button type="button" class="btn" id="sa-csv">Download CSV of the lowest eigenvalues</button></div>
       </section>
 
       <section class="pn" id="eos" aria-labelledby="h-eos" hidden>

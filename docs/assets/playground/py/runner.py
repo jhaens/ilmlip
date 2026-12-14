@@ -8,7 +8,7 @@ import numpy as np
 from ase import units
 from ase.calculators.singlepoint import SinglePointCalculator
 
-from . import eosfit
+from . import eosfit, elastic, phonons
 from . import io as pgio
 from . import vibes
 
@@ -190,9 +190,14 @@ def _where(exc):
     return f" (line {lines[-1]})" if lines else ""
 
 
+def preparing():
+    post({"type": "status", "stage": "run", "progress": None, "text": "Preparing the plots..."})
+
+
 def report_vibrations(atoms, hessian=None, sigma=10.0, temperature=None):
     """Send the mode table, zero-point energy and density of states for a Hessian (eV/A^2, 3N x 3N, from
     displacements of the atoms) to the page (message type 'vibrations').  An ase Vibrations object is accepted too."""
+    preparing()
     if hessian is None:
         data = atoms.get_vibrations()
         atoms, hessian = data.get_atoms(), data.get_hessian_2d()
@@ -202,12 +207,51 @@ def report_vibrations(atoms, hessian=None, sigma=10.0, temperature=None):
 
 def report_eos(eos, atoms, pressure=None):
     """Fit an ase.eos.EquationOfState, print the summary and send the result to the page (message type 'eos')."""
+    preparing()
     r = eosfit.analyse(eos, atoms, pressure)
     if "v0" in r:
         print(f"V0 = {r['v0']:.3f} A^3 ({r['v0_atom']:.3f} A^3/atom), E0 = {r['e0']:.5f} eV, B = {r['B_GPa']:.1f} GPa")
     for note in r["notes"]:
         print(note)
     post({"type": "eos", "result": r})
+
+
+def report_phonons(ph, kpath=None, mesh=(12, 12, 12), sigma=0.1):
+    """Send the band structure along an ase BandPath (default: the lattice's standard path) and the density of states
+    of a finished phonons.Phonons run to the page (message type 'phonons')."""
+    preparing()
+    path = kpath if kpath is not None else ph.atoms.cell.bandpath(npoints=150, pbc=ph.atoms.pbc)
+    r = ph.analyse(path, mesh, sigma)
+    print(f"{r['n_atoms']} atoms, supercell {'x'.join(map(str, r['supercell']))}, frequencies {r['f_min']:.3f} to {r['f_max']:.2f} THz")
+    for note in r["notes"]:
+        print(note)
+    if ph.reduced_from and ph.reduced_from != len(ph.atoms):
+        post({"type": "frame", "frame": frame_msg(ph.atoms, {"step": 0})})
+        r["structure"] = {**pgio.info(ph.atoms, S.species), "primitive": True, "note": f"Reduced from {ph.reduced_from} atoms."}
+    post({"type": "phonons", "result": r})
+
+
+def report_elastic(C, stress0=None, unconverged=0):
+    """Analyse a 6x6 stiffness matrix (GPa, Voigt order xx yy zz yz xz xy), print the summary and send it to the page.
+    stress0 is the Voigt stress of the reference cell (GPa), unconverged the number of strain points whose relaxation stopped early."""
+    preparing()
+    r = elastic.analyse(C, stress0, unconverged)
+    if r["stable"]:
+        print(f"B = {r['B']:.1f} GPa, G = {r['G']:.1f} GPa (Voigt-Reuss-Hill), E = {r['E']:.1f} GPa, nu = {r['nu']:.3f}")
+    for note in r["notes"]:
+        print(note)
+    post({"type": "elastic", "result": r})
+
+
+def report_saddle(energy, converged, steps, eigenvalues=None):
+    """Send the result of a dimer search to the page (message type 'saddle'): energy relative to the start (eV), the
+    converged flag, the step count and, when checked, the eigenvalues of the free-atom Hessian (eV/A^2)."""
+    preparing()
+    r = dict(energy=float(energy), converged=bool(converged), steps=int(steps), eigenvalues=None)
+    if eigenvalues is not None:
+        ev = np.asarray(eigenvalues, float)
+        r.update(eigenvalues=ev[:6].tolist(), n_negative=int((ev < -0.01).sum()), n_modes=len(ev))
+    post({"type": "saddle", "result": r})
 
 
 def vib_frames(mode, amplitude=0.5, n=12):
@@ -286,7 +330,7 @@ def apply_charge_spin():
 
 async def run(code):
     """Execute code; returns {ok, error?, stopped?, stats, time_ps}.  Globals: atoms, calc, images, emit,
-    make_calc, report_vibrations, report_eos."""
+    make_calc, report_vibrations, report_eos, report_phonons, report_elastic, report_saddle, Phonons, primitive_cell."""
     S.warned = False
     S.last_tick = S.t0 = time.monotonic()
     S.steps = S.emits = S.per_step = 0
@@ -300,7 +344,8 @@ async def run(code):
     except ValueError as e:
         return {"ok": False, "error": str(e)}
     g = {"__name__": "__main__", "atoms": S.atoms, "calc": S.calc, "images": S.images or [S.atoms], "set_view": set_view,
-         "emit": emit, "make_calc": S.make_calc, "report_vibrations": report_vibrations, "report_eos": report_eos, "_tick": _tick}
+         "emit": emit, "make_calc": S.make_calc, "report_vibrations": report_vibrations, "report_eos": report_eos,
+         "report_phonons": report_phonons, "report_elastic": report_elastic, "report_saddle": report_saddle, "Phonons": phonons.Phonons, "primitive_cell": phonons.primitive_cell, "_tick": _tick}
     try:
         r = eval(compiled, g)
         if r is not None:
@@ -385,6 +430,14 @@ def structure(source, payload, role="main"):
 def template(task, params=None):
     from . import tasks
     return tasks.template(task, params)
+
+
+def export_script(fmt, code, model, charge, spin, start, title, image=None, page=None, page_note=None):
+    """start is the extxyz of the initial structure; NEB adds the final one."""
+    from . import tasks
+    final = S.images[-1] if len(S.images) > 1 else None
+    structures = [start] + ([pgio.write("extxyz", [final]).decode()] if final is not None else [])
+    return tasks.export_script(code, fmt, model, charge, spin, structures, title, image, page, page_note)
 
 
 def call(name, args=()):

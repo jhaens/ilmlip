@@ -15,7 +15,7 @@ if (pool) importScripts(new URL('engine/ilmlip_engine_mt' + RS + '.js', self.loc
 
 const PYODIDE = 'https://cdn.jsdelivr.net/pyodide/v0.28.3/full/';
 const ASE = 'ase==3.30.0';
-const PY_FILES = ['ilmlip_web.py', 'io.py', 'vibes.py', 'eosfit.py', 'runner.py', 'tasks.py'];
+const PY_FILES = ['ilmlip_web.py', 'io.py', 'vibes.py', 'eosfit.py', 'phonons.py', 'elastic.py', 'runner.py', 'tasks.py'];
 
 let base = '', py = null, R = null, manifest = null, advanced = {}, demo = true, engineApi = false;
 let busy = false, threads = 0, mtOk = false;
@@ -491,6 +491,7 @@ const handlers = {
     const pp = py.toPy(msg.params || {});
     try { return R.template(msg.task, pp); } finally { pp.destroy(); }
   },
+  export_script: async (msg) => R.export_script(msg.fmt, msg.code, msg.model ?? undefined, msg.charge ?? undefined, msg.spin ?? undefined, msg.start, msg.title, msg.image ?? undefined, msg.page ?? undefined),
   call: async (msg) => R.call(msg.fn, msg.args || []),
   run: async (msg) => {
     R.set_stop(false);
@@ -498,9 +499,9 @@ const handlers = {
     gpu.lastEnd = null;
     if (/ase\.vibrations|ase\.spectrum|matplotlib/.test(msg.code)) {
       status('packages', 'Loading matplotlib (needed by ase.vibrations, about 9 MB)', null);
-      await py.loadPackage('matplotlib');
+      await py.loadPackage('matplotlib', {messageCallback: () => {}});
     }
-    await py.loadPackagesFromImports(msg.code);
+    await py.loadPackagesFromImports(msg.code, {messageCallback: () => {}});
     status('run', 'Running', null);
     const v = plain(await R.run(msg.code));
     status('ready', 'Ready', 1);
