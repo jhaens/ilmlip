@@ -92,7 +92,7 @@
 
     // automatic: the cores up to POOL, one thread below 16 atoms
     _nthreads(n) {
-      if (!(this.m.HEAPU8.buffer instanceof SharedArrayBuffer)) return 1;
+      if (typeof SharedArrayBuffer === 'undefined' || !(this.m.HEAPU8.buffer instanceof SharedArrayBuffer)) return 1;
       return this.threads > 0 ? Math.min(this.threads, POOL) : n < 16 ? 1 : Math.min(POOL, (root.navigator && root.navigator.hardwareConcurrency) || 4);
     }
 
