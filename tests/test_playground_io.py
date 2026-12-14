@@ -190,12 +190,12 @@ def run_template(task, atoms, params=None):
     def report_phonons(ph, kpath, mesh=(12, 12, 12), sigma=0.1):
         got["ph"] = ph.analyse(kpath, mesh, sigma)
 
-    def report_elastic(C):
-        got["C"], got["el"] = np.array(C), elastic.analyse(C)
+    def report_elastic(C, stress0=None, unconverged=0):
+        got["C"], got["el"] = np.array(C), elastic.analyse(C, stress0, unconverged)
 
     atoms = atoms.copy()
     calc = EMT()
-    exec(tasks.template(task, params), {"atoms": atoms, "calc": calc, "emit": lambda *a, **k: None, "Phonons": phonons.Phonons,
+    exec(tasks.template(task, params), {"atoms": atoms, "calc": calc, "emit": lambda *a, **k: None, "Phonons": phonons.Phonons, "primitive_cell": phonons.primitive_cell,
                                        "report_phonons": report_phonons, "report_elastic": report_elastic})
     return got
 
@@ -233,7 +233,7 @@ def test_phonons_cu():
 
 def test_phonons_atom_limit():
     with pytest.raises(AssertionError, match="too large"):
-        run_template("phonons", bulk("Cu", cubic=True).repeat(3), {"supercell": 3, "relax": False})
+        run_template("phonons", bulk("Cu", cubic=True).repeat(3), {"supercell": 3, "relax": False, "primitive": False})
 
 
 def test_elastic_cu():

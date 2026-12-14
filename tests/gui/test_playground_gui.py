@@ -4,6 +4,7 @@ Without the WASM engine the page runs ASE with EMT (demo mode); the tests marked
 """
 import io
 import json
+import math
 import re
 import time
 from urllib.parse import quote
@@ -694,8 +695,20 @@ def click_atom(page, i, shift=False):
         page.keyboard.up("Shift")
 
 
+def dihedral(q):
+    """Dihedral angle in degrees of four points."""
+    sub = lambda u, v: [a - b for a, b in zip(u, v)]
+    dot = lambda u, v: sum(a * b for a, b in zip(u, v))
+    b0, b1, b2 = sub(q[0], q[1]), sub(q[2], q[1]), sub(q[3], q[2])
+    n = dot(b1, b1) ** .5
+    b1 = [a / n for a in b1]
+    v = [a - dot(b0, b1) * c for a, c in zip(b0, b1)]
+    w = [a - dot(b2, b1) * c for a, c in zip(b2, b1)]
+    cross = [b1[1] * v[2] - b1[2] * v[1], b1[2] * v[0] - b1[0] * v[2], b1[0] * v[1] - b1[1] * v[0]]
+    return math.degrees(math.atan2(dot(cross, w), dot(v, w)))
+
+
 def test_dihedral_label(main):
-    from ase import Atoms
     page = main.wait()
     load_text(page, CHAIN)
     page.wait_for_function("window.__pg.initial?.numbers.length === 6", timeout=30000)
@@ -706,8 +719,7 @@ def test_dihedral_label(main):
     page.wait_for_timeout(300)
     lab = page.locator("#viewer .mv-m").inner_text()
     p = page.evaluate("window.__pg.viewer.positions()")
-    a = Atoms("C2OH2N", positions=[p[3 * i:3 * i + 3] for i in range(6)])
-    want = a.get_dihedral(3, 0, 1, 2)
+    want = dihedral([p[3 * i:3 * i + 3] for i in (3, 0, 1, 2)])
     got = float(lab.rstrip("°"))
     assert abs((got - want + 180) % 360 - 180) < 1, (lab, want)
     click_atom(page, 4, shift=True)      # five atoms: no measurement
@@ -886,8 +898,8 @@ def test_cell_option_follows_periodicity(main):
     assert "add vacuum" in note.inner_text()
     boxed = WATER.replace("water", 'Lattice="12 0 0 0 12 0 0 0 12" Properties=species:S:1:pos:R:3 pbc="F F F"', 1)
     load_text(page, boxed)
-    page.wait_for_function("window.__pg.initial?.numbers.length === 3", timeout=30000)
-    assert "non-periodic" in info(page) and box.is_enabled()
+    page.wait_for_function("!document.querySelector('#t-form [data-key=\"cell\"] input')?.disabled", timeout=30000)
+    assert "non-periodic" in info(page)
     box.check()
     page.wait_for_timeout(600)
     assert "treated as periodic" in note.inner_text()
