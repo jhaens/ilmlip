@@ -3,6 +3,7 @@
 Without the WASM engine the page runs ASE with EMT (demo mode); the tests marked engine need a build from docs/wasm/build.sh.
 """
 import io
+import os
 import json
 import math
 import re
@@ -14,7 +15,7 @@ import pytest
 pytest.importorskip("playwright")
 from PIL import Image  # noqa: E402
 
-from conftest import App, BOOT_MS  # noqa: E402
+from conftest import App, BOOT_MS, ROOT  # noqa: E402
 
 WATER = "3\nwater\nO 0 0 0\nH 0.76 0.59 0\nH -0.76 0.59 0\n"
 
@@ -472,6 +473,22 @@ def test_mobile_bars_scroll_with_page(boot):
     assert page.evaluate("getComputedStyle(document.querySelector('#ctl')).overflowY") == "visible"
 
 
+def test_own_checkpoint_converts_in_the_worker(browser, site):
+    ck = os.environ.get("ILMLIP_OWN_PT")
+    if not ck:
+        pytest.skip("set ILMLIP_OWN_PT to a fine-tuned .pt checkpoint")
+    app = App(browser, site, viewport={"width": 1280, "height": 800})
+    page = app.wait()
+    with page.expect_file_chooser() as fc:
+        page.select_option("#model", "__own__")
+    fc.value.set_files(ck)
+    name = "Own: " + os.path.basename(ck)[:-3]
+    page.wait_for_function(f"document.getElementById('model').value === {json.dumps(name)}", timeout=BOOT_MS)
+    assert "4.8 MB" in page.inner_text("#model")
+    assert app.errors == []
+    app.close()
+
+
 @pytest.mark.engine
 class TestEngine:
     @pytest.fixture(scope="class")
@@ -500,6 +517,41 @@ class TestEngine:
             assert page.locator("#m-el-list i:not(.off)").count() == n
         assert page.locator("#m-el-list i.off[title='Fm: not covered']").count() == 1
         assert "OAM-XXL-omat" in page.eval_on_selector_all("#model option:not([disabled])", "o => o.map(x => x.value)")
+
+    def test_own_model_file(self, eng, tmp_path):
+        app, page = eng
+        own = tmp_path / "mine.bin"
+        own.write_bytes((ROOT / "docs/assets/playground/models/OAM-XS-omat.bin").read_bytes())
+        with page.expect_file_chooser() as fc:
+            page.select_option("#model", "__own__")
+        fc.value.set_files(str(own))
+        page.wait_for_function("document.getElementById('model').value === 'Own: mine'", timeout=BOOT_MS)
+        page.wait_for_function("document.getElementById('m-el-sum').textContent.startsWith('89 elements')", timeout=BOOT_MS)
+        assert "with stress" in page.inner_text("#m-info")
+        page.locator("#build-box").evaluate("e => e.open = true")
+        page.select_option("#b-kind", "bulk")
+        page.wait_for_function("document.getElementById('s-info').textContent.includes('Cu32')", timeout=60000)
+        pick_task(page, "md")
+        setf(page, "steps", "10")
+        page.click("#run")
+        page.wait_for_function("document.getElementById('stop').disabled === false", timeout=60000)
+        page.wait_for_function("document.getElementById('run')?.disabled === false", timeout=BOOT_MS)
+        assert page.locator("#props tr").count() > 0
+        assert app.errors == []
+
+    def test_own_checkpoint_is_converted_in_the_page(self, eng):
+        ck = os.environ.get("ILMLIP_OWN_PT")
+        if not ck:
+            pytest.skip("set ILMLIP_OWN_PT to a fine-tuned .pt checkpoint")
+        app, page = eng
+        with page.expect_file_chooser() as fc:
+            page.select_option("#model", "__own__")
+        fc.value.set_files(ck)
+        name = "Own: " + os.path.basename(ck)[:-3]
+        page.wait_for_function(f"document.getElementById('model').value === {json.dumps(name)}", timeout=BOOT_MS)
+        page.wait_for_function("/elements/.test(document.getElementById('m-el-sum').textContent)", timeout=BOOT_MS)
+        assert "with stress" in page.inner_text("#m-info")
+        assert app.errors == []
 
     def test_md_xs(self, eng):
         app, page = eng

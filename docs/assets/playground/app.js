@@ -660,6 +660,27 @@
       return false;
     });
   }
+  const OWN = "__own__";
+  // what the worker needs to load model m: a file's bytes for an own model, else its name
+  const modelArgs = (m) => [{ name: m.name, ...(m.data ? { bytes: m.data.slice() } : {}), ...(isCS(m) ? { charge: S.charge, spin: S.spin } : {}) }];
+  const modelCall = (m) => { const a = modelArgs(m)[0]; return call("set_model", a, a.bytes ? [a.bytes.buffer] : undefined); };
+  // a .pt checkpoint is converted in the worker, a .bin is the engine file already
+  async function ownBytes(file) {
+    const raw = new Uint8Array(await file.arrayBuffer());
+    if (/\.bin$/i.test(file.name)) return raw;
+    return call("convert_pt", { bytes: raw }, [raw.buffer]);
+  }
+  async function addOwn(file) {
+    setStatus(/\.bin$/i.test(file.name) ? "" : "Converting the checkpoint");
+    const data = await ownBytes(file);
+    setStatus("");
+    const stem = file.name.replace(/\.(bin|pt)$/i, "");
+    const name = `Own: ${stem}`;
+    const m = { name, family: "Own models", own: true, data, bytes: data.length, file: `${stem}.pt`, elements: [], notes: "your file" };
+    S.models = S.models.filter((x) => x.name !== name).concat(m);
+    $("model").innerHTML = modelOptions();
+    await setModel(name);
+  }
   async function setModel(name) {
     const m = S.models.find((x) => x.name === name);
     if (!m) return;
@@ -667,9 +688,10 @@
     $("model").value = name;
     modelInfo();
     $("run").disabled = true;
-    S.modelReady = m.adv ? Promise.resolve() : call("set_model", { name, ...(isCS(m) ? { charge: S.charge, spin: S.spin } : {}) }).catch((e) => { showError(e); throw e; });
+    S.modelReady = m.adv ? Promise.resolve() : modelCall(m).catch((e) => { showError(e); throw e; });
     try {
       const r = await S.modelReady;
+      if (r?.head && m.own) Object.assign(m, r.head);
       if (S.model === m && Array.isArray(r?.species)) { S.species = r.species; modelInfo(); }
       chargeHint();
     } catch { /* shown */ }
@@ -684,6 +706,8 @@
       if (!groups.has(g)) groups.set(g, []);
       groups.get(g).push(`<option value="${esc(m.name)}">${esc(m.name)}${m.bytes ? ` · ${mb(m.bytes)}` : ""}</option>`);
     }
+    groups.set("Your own model", [...(groups.get("Own models") || []), `<option value="${OWN}">Own model (exported .bin file)…</option>`]);
+    groups.delete("Own models");
     return [...groups].map(([g, o]) => `<optgroup label="${esc(g)}">${o.join("")}</optgroup>`).join("");
   }
 
@@ -862,7 +886,7 @@
     const need = needAdvanced();
     if (!need && S.advLoaded && !S.model.adv && !advWant()) {
       S.advLoaded = null;
-      S.modelReady = call("set_model", { name: S.model.name, charge: S.charge, spin: S.spin }).catch((x) => { showError(x); throw x; });
+      S.modelReady = modelCall(S.model).catch((x) => { showError(x); throw x; });
     }
     if (need) {
       S.advBusy = true; refreshButtons();
@@ -957,7 +981,7 @@
       const m = S.model;
       S.advLoaded = null; S.species = null;
       if (m && !m.adv) {
-        S.modelReady = call("set_model", { name: m.name, ...(isCS(m) ? { charge: S.charge, spin: S.spin } : {}) });
+        S.modelReady = modelCall(m);
         const r = await S.modelReady;
         if (Array.isArray(r?.species)) S.species = r.species;
       } else S.modelReady = Promise.resolve();
@@ -1091,7 +1115,7 @@
       const cs = isCS(S.model) && !S.demo;
       const image = fmt === "ipynb" ? await snapshotB64().catch(() => null) : null;
       const link = shareUrl();
-      const text = await call("export_script", { fmt, code: $("code").value, model: S.demo ? null : S.model.name,
+      const text = await call("export_script", { fmt, code: $("code").value, model: S.demo ? null : S.model.own ? S.model.file : S.model.name,
         charge: cs ? S.charge : null, spin: cs ? S.spin : null, start: extxyz(S.initial), title: `ILMlip ${S.task}`,
         image, page: link.url, page_note: link.note && "The structure is too large to embed in the link, so load it by hand." });
       save(new Blob([text], { type: fmt === "py" ? "text/x-python" : "application/x-ipynb+json" }), `${fileStem()}.${fmt}`);
@@ -1221,7 +1245,17 @@
     $("share").onclick = share;
     $("export-py").onclick = () => exportRun("py");
     $("export-ipynb").onclick = () => exportRun("ipynb");
-    $("model").onchange = (e) => setModel(e.target.value);
+    $("model").onchange = (e) => {
+      if (e.target.value !== OWN) return setModel(e.target.value);
+      e.target.value = S.model?.name ?? "";
+      $("own-file").click();
+    };
+    $("own-file").onchange = async (e) => {
+      const f = e.target.files[0];
+      e.target.value = "";
+      if (!f) return;
+      try { await addOwn(f); } catch (x) { showError(x); }
+    };
     for (const [id, key, lo, hi] of [["m-charge", "charge", -20, 20], ["m-spin", "spin", 1, 21]]) {
       $(id).oninput = (e) => {
         const v = Number(e.target.value), ok = Number.isInteger(v) && v >= lo && v <= hi;

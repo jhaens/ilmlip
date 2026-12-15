@@ -58,7 +58,7 @@ jobs:
           - name: core
             timeout: 25
             files: >-
-              tests/test_model.py tests/test_products.py tests/test_data.py tests/test_dedup.py tests/test_docs.py tests/test_docs_build.py tests/test_docs_models.py tests/test_docs_links.py tests/test_whitening.py tests/test_bounds.py tests/test_switches.py tests/test_stress_flag.py tests/test_d3.py tests/test_ci_lanes.py tests/test_doctor.py tests/test_lazy_import.py tests/test_playground_io.py tests/test_playground_nl.py tests/test_playground_export.py tests/test_playground_phonon_elastic.py tests/test_playground_phonon_primitive.py
+              tests/test_model.py tests/test_products.py tests/test_data.py tests/test_dedup.py tests/test_docs.py tests/test_docs_build.py tests/test_docs_models.py tests/test_docs_links.py tests/test_whitening.py tests/test_bounds.py tests/test_switches.py tests/test_stress_flag.py tests/test_d3.py tests/test_ci_lanes.py tests/test_doctor.py tests/test_lazy_import.py tests/test_playground_io.py tests/test_playground_nl.py tests/test_playground_export.py tests/test_playground_phonon_elastic.py tests/test_playground_phonon_primitive.py tests/test_ptconvert.py
           - name: cpu-engine-calculator
             timeout: 30
             files: >-
