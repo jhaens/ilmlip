@@ -15,7 +15,7 @@ if (pool) importScripts(new URL('engine/ilmlip_engine_mt' + RS + '.js', self.loc
 
 const PYODIDE = 'https://cdn.jsdelivr.net/pyodide/v0.28.3/full/';
 const ASE = 'ase==3.30.0';
-const PY_FILES = ['ilmlip_web.py', 'io.py', 'vibes.py', 'eosfit.py', 'phonons.py', 'elastic.py', 'runner.py', 'tasks.py'];
+const PY_FILES = ['ilmlip_web.py', 'io.py', 'vibes.py', 'eosfit.py', 'phonons.py', 'elastic.py', 'runner.py', 'tasks.py', 'ptconvert.py'];
 
 let base = '', py = null, R = null, manifest = null, advanced = {}, demo = true, engineApi = false;
 let busy = false, threads = 0, mtOk = false;
@@ -450,6 +450,7 @@ async function setModel(msg) {
   let out;
   try { out = plain(R.set_model(mp, av)); } finally { if (mp) mp.destroy(); av.destroy(); }
   if (msg.charge != null) R.set_charge_spin(msg.charge, msg.spin == null ? 1 : msg.spin);
+  if (meta) out.head = {stress: !!meta.stress, rcut: meta.rcut, n_params: meta.n_params, charge_spin: meta.charge_spin ?? null};
   status('ready', 'Model ' + msg.name, 1);
   return out;
 }
@@ -481,6 +482,15 @@ const handlers = {
     return {mode: 'gpu', note: 'GPU readout: the speed is checked during the first steps'};
   },
   set_model: setModel,
+  // a PyTorch checkpoint to the engine file, in numpy
+  convert_pt: async (msg) => {
+    py.FS.writeFile('/tmp/own.pt', msg.bytes);
+    const proxy = py.runPython("from playground import ptconvert\nptconvert.convert(open('/tmp/own.pt', 'rb').read())");
+    const out = proxy.toJs();
+    proxy.destroy();
+    py.FS.unlink('/tmp/own.pt');
+    return out;
+  },
   structure: async (msg) => {
     let payload = msg.spec || {};
     if (msg.source === 'file') payload = {name: msg.name, bytes: toBytes(msg)};

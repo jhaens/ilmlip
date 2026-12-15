@@ -7,6 +7,7 @@ The basic .bin files are not committed (gitignored); CI and the deploy export th
 checkpoints (gh release download v1.0 -R jhaens/ilmlip-models), and manifest.json must come out unchanged. Tests that
 read them skip when they are missing, and fail under ILMLIP_REQUIRE_MODELS=1. Docs previews build without models.
     python docs/wasm/export_model.py OAM-S-omat OMOL-S --out DIR [--float64]
+    python docs/wasm/export_model.py --own my_model.pt [--out DIR]    # a fine-tuned checkpoint, for "Own model" on the page
 
 File layout: see README.md. OMOL charge and multiplicity are folded in at export time (--charge, --spin).
 """
@@ -113,6 +114,7 @@ def note(name, head):
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("names", nargs="*", default=PLAYGROUND)
+    p.add_argument("--own", nargs="+", metavar="CKPT", help="export these checkpoint files as <name>.bin, all trained elements, no manifest entry")
     p.add_argument("--out", default=str(Path(__file__).resolve().parents[1] / "assets" / "playground" / "models"))
     p.add_argument("--float64", action="store_true")
     p.add_argument("--elements", nargs="*", help="symbols to keep (default: the family's set; --elements alone: all trained); only elements the model was trained on ship")
@@ -120,6 +122,13 @@ def main():
     p.add_argument("--spin", type=int)
     a = p.parse_args()
     out = Path(a.out)
+    if a.own:
+        out = Path(a.out) if "--out" in sys.argv else Path.cwd()
+        out.mkdir(parents=True, exist_ok=True)
+        for ck in a.own:
+            r = export(Path(ck).stem, out, a.float64, a.charge, a.spin, [], ck)
+            print(f"{r['file']}: {r['bytes'] / 1e6:.2f} MB, {len(r['head']['species'])} elements, rcut {r['head']['rcut']:g}, stress {r['head']['stress']}")
+        return
     out.mkdir(parents=True, exist_ok=True)
     manifest = []
     for name in a.names:

@@ -93,6 +93,7 @@
         <h2 id="h-model"><span>2</span> Model</h2>
         <label class="sr" for="model">Model</label>
         <select id="model" disabled><option>Loading</option></select>
+        <input type="file" id="own-file" accept=".pt,.bin" hidden>
         <p class="info" id="m-info"></p>
         <div id="m-cs" hidden>
           <div class="fld"><label for="m-charge">Charge</label><input type="number" id="m-charge" value="0" step="1" min="-20" max="20"></div>
@@ -103,7 +104,7 @@
           <p class="small" id="m-el-sum"></p>
           <div class="els" id="m-el-list" role="img"></div>
         </div>
-        <p class="small">More about the models on <a href="models.html">Models</a>.</p>
+        <p class="small">More about the models on <a href="models.html">Models</a>. For a fine-tuned model, pick Own model and choose its <code>.pt</code> checkpoint. It is converted in your browser and never uploaded.</p>
       </section>
 
       <section class="pn" aria-labelledby="h-task">
