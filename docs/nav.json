@@ -5,6 +5,7 @@
     {"title": "Guides", "href": "guides.html", "md": "guides.md"},
     {"title": "Performance", "href": "performance.html", "md": "performance.md"},
     {"title": "Try it", "href": "playground.html"},
+    {"title": "How it works", "href": "architecture.html"},
     {"title": "Reference", "href": "reference.html", "md": "reference.md"},
     {"title": "Builder", "href": "builder.html"},
     {"title": "GitHub", "href": "@repo"}

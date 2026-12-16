@@ -99,7 +99,7 @@ const CSS = `.mv{position:relative;overflow:hidden;touch-action:none;user-select
 .mv .mv-e{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:16px;font:14px system-ui,sans-serif;color:var(--mv-fg)}`;
 
 const NONMETAL = new Set([1, 2, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18, 32, 33, 34, 35, 36, 52, 53, 54]);   // pure-metal frames get no bonds
-const NOOP = ['setFrames', 'appendFrame', 'replaceLast', 'setFrame', 'clear', 'onFrame', 'setStyle', 'showForces', 'showCell', 'resetView', 'setDark', 'setAutoRotate', 'setOrthographic', 'play', 'pause', 'setFps', 'setLoop'];
+const NOOP = ['setFrames', 'appendFrame', 'replaceLast', 'setFrame', 'clear', 'onFrame', 'setStyle', 'showForces', 'showCell', 'resetView', 'setDark', 'setAutoRotate', 'setOrthographic', 'play', 'pause', 'setFps', 'setLoop', 'setOverlay', 'fitTo', 'onPick', 'onHover', 'onView'];
 
 export function createViewer(host, opts = {}) {
   const { controls = true, onEdit, canEdit } = opts;
@@ -130,7 +130,7 @@ export function createViewer(host, opts = {}) {
     const u = {}; for (let i = 0, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i < n; i++) { const k = gl.getActiveUniform(p, i).name; u[k] = gl.getUniformLocation(p, k); }
     return { p, u };
   };
-  let PS, PC, PL, sBuf, cBuf, mBuf, iBuf, lBuf, sVao, cVao, lVao, lost = false;
+  let PS, PC, PL, sBuf, cBuf, mBuf, iBuf, lBuf, oBuf, sVao, cVao, lVao, oVao, lost = false;
 
   // instance buffers: spheres, cylinders, the cylinder mesh (cos, sin, t)
   const mkVao = (setup) => { const v = gl.createVertexArray(); gl.bindVertexArray(v); setup(); gl.bindVertexArray(null); return v; };
@@ -156,12 +156,13 @@ export function createViewer(host, opts = {}) {
   // programs, buffers and vertex arrays; again: after a lost context
   function initGL(again) {
     PS = prog(SPH_VS, SPH_FS); PC = prog(CYL_VS, CYL_FS); PL = prog(LINE_VS, LINE_FS);
-    sBuf = gl.createBuffer(); cBuf = gl.createBuffer(); mBuf = gl.createBuffer(); iBuf = gl.createBuffer(); lBuf = gl.createBuffer();
+    oBuf = gl.createBuffer(); sBuf = gl.createBuffer(); cBuf = gl.createBuffer(); mBuf = gl.createBuffer(); iBuf = gl.createBuffer(); lBuf = gl.createBuffer();
     sVao = mkVao(() => { gl.bindBuffer(gl.ARRAY_BUFFER, sBuf); inst(0, 4, 32, 0); inst(1, 4, 32, 16); });
     cVao = cylVao(cBuf);
     meshSides = 0; setMesh(14);
     // line, point and face vertices: xyz, dash coordinate (< 0: solid), rgba
-    lVao = mkVao(() => { gl.bindBuffer(gl.ARRAY_BUFFER, lBuf); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16); });
+    const lineVao = (buf) => mkVao(() => { gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16); });
+    lVao = lineVao(lBuf); oVao = lineVao(oBuf);
     if (again) { fbo = undefined; cw = 0; built = false; }
   }
   initGL(false);
@@ -177,6 +178,7 @@ export function createViewer(host, opts = {}) {
   let frames = [], cur = 0, follow = true, style = 'clean', forces = false, cell = true, ortho = false, obBtn = null;
   let touched = false, R, C = [0, 0, 0], D = 10, Rs = 5, sel = [], fscale = 0, playing = null, fps = 20, loop = true, bg = [1, 1, 1], isDark = false;
   let frameCbs = [], dirty = false, built = false;
+  let ov = null, ovSph = [], fitPts = null, pickCbs = [], hoverCbs = [], viewCbs = [], lastHover = -1;
   const defaultR = () => mul(rotX(-0.35), rotY(0.55));
   R = defaultR();
 
@@ -255,6 +257,11 @@ export function createViewer(host, opts = {}) {
     return out; // flat: atom, displacement to the neighbour (nearest image)
   }
 
+  const acol = (i, z) => {
+    const c = ov?.colors?.[i] || col(z), d = ov?.dim?.[i] || 0;
+    return d ? c.map((x, k) => x + (bg[k] - x) * d) : c;
+  };
+
   function build() {
     built = true; const f = frames[cur]; nS = nC = 0;
     if (!f) return;
@@ -263,16 +270,16 @@ export function createViewer(host, opts = {}) {
     const nbond = new Uint16Array(n); for (let k = 0; k < bl.length; k += 4) nbond[bl[k]]++;
     sArr = grow(sArr, 8 * n); const stick = st.stick;
     for (let i = 0; i < n; i++) {
-      const c = col(Z[i]), r = st.lone && !nbond[i] ? st.lone : st.ball(Z[i]);
-      sArr.set([P[3 * i], P[3 * i + 1], P[3 * i + 2], r, c[0], c[1], c[2], sel.includes(i) ? 1 : 0], 8 * i);
+      const c = acol(i, Z[i]), r = st.lone && !nbond[i] ? st.lone : st.ball(Z[i]);
+      sArr.set([P[3 * i], P[3 * i + 1], P[3 * i + 2], r, c[0], c[1], c[2], sel.includes(i) || ov?.halo?.includes(i) ? 1 : 0], 8 * i);
     }
     nS = wire ? 0 : n;
     setMesh(bl.length / 4 + n > 15000 ? 6 : 14);
     const fl = forces && f.forces, cl = cell && cellOf(f);
-    cArr = grow(cArr, 11 * (bl.length / 4 + (fl ? 2 * n : 0) + 8));
+    cArr = grow(cArr, 11 * (bl.length / 4 + (fl ? 2 * n : 0) + (ov ? (ov.edges?.length || 0) + 2 * (ov.arrows?.length || 0) : 0) + 8));
     const put = (a, ra, b, rb, c) => { cArr.set([a[0], a[1], a[2], ra, b[0], b[1], b[2], rb, c[0], c[1], c[2]], 11 * nC++); };
     if (!wire) for (let k = 0; k < bl.length; k += 4) {
-      const i = bl[k], c = col(Z[i]), g = st.grey, p = [P[3 * i], P[3 * i + 1], P[3 * i + 2]];
+      const i = bl[k], c = acol(i, Z[i]), g = st.grey, p = [P[3 * i], P[3 * i + 1], P[3 * i + 2]];
       put(p, stick, [p[0] + bl[k + 1] / 2, p[1] + bl[k + 2] / 2, p[2] + bl[k + 3] / 2], stick, [c[0] + (GREY[0] - c[0]) * g, c[1] + (GREY[1] - c[1]) * g, c[2] + (GREY[2] - c[2]) * g]);
     }
     if (fl) {
@@ -286,7 +293,27 @@ export function createViewer(host, opts = {}) {
       }
     }
     const Lv = [], Pv = [], Sv = [], Fv = [], ink = isDark ? [0.85, 0.87, 0.92] : [0.15, 0.16, 0.2];
-    const mixc = (a, b, t) => a.map((x, k) => x + (b[k] - x) * t), vis = (c) => (Math.abs(lum(c) - lum(bg)) < 0.35 ? mixc(c, ink, 0.6) : c);
+    const mixc = (a, b, t) => a.map((x, k) => x + (b[k] - x) * t);
+    ovSph = [];
+    if (ov) {
+      const at = (x) => (typeof x === 'number' ? [P[3 * x], P[3 * x + 1], P[3 * x + 2]] : x), fade = (c, a) => (a === undefined || a >= 1 ? c : mixc(bg, c, a));
+      for (const e of ov.edges || []) { const r = e.radius ?? 0.05, c = fade(e.color, e.alpha); put(at(e.a), r, at(e.b), r, c); }
+      for (const w of ov.arrows || []) {
+        const p = at(w.a), L = Math.hypot(...w.vec); if (L < 1e-6) continue;
+        const h = Math.min(0.3, 0.4 * L), u = w.vec.map((x) => x / L), q = p.map((x, k) => x + u[k] * (L - h)), e = p.map((x, k) => x + u[k] * L), c = w.color || ACC;
+        put(p, 0.035, q, 0.035, c); put(q, 0.1, e, 0, c);
+      }
+      for (const s of ov.spheres || []) {
+        const c = at(s.center), r = s.radius, col3 = s.color || ACC, a = s.alpha ?? 0.1, nu = 28, nv = 16;
+        ovSph.push({ c, r, col: col3 });
+        const V = (i, j) => { const th = Math.PI * j / nv, ph = 2 * Math.PI * i / nu; return [c[0] + r * Math.sin(th) * Math.cos(ph), c[1] + r * Math.cos(th), c[2] + r * Math.sin(th) * Math.sin(ph)]; };
+        for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) {
+          const p00 = V(i, j), p10 = V(i + 1, j), p01 = V(i, j + 1), p11 = V(i + 1, j + 1);
+          for (const p of [p00, p10, p01, p10, p11, p01]) Fv.push(...p, -1, ...col3, a);
+        }
+      }
+    }
+    const vis = (c) => (Math.abs(lum(c) - lum(bg)) < 0.35 ? mixc(c, ink, 0.6) : c);
     if (wire) {
       for (let k = 0; k < bl.length; k += 4) {
         const i = bl[k], c = vis(col(Z[i]));
@@ -335,14 +362,22 @@ export function createViewer(host, opts = {}) {
     aLab.forEach((e, k) => { e.style.color = css((isDark ? AXD : AXL)[k]); });
     built = false;
   }
+  function sphereExt() {
+    const f = frames[0] || frames[cur]; if (!f || !ov?.spheres) return [];
+    return ov.spheres.map((s) => [...(typeof s.center === 'number' ? Array.from(f.positions.slice(3 * s.center, 3 * s.center + 3)) : s.center), s.radius]);
+  }
   function fit() {
     const f = frames[0] || frames[cur]; if (!f) return;
     const n = f.numbers.length, P = f.positions, lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30], cl = cell && cellOf(f);
     const pts = []; for (let i = 0; i < n; i++) pts.push([P[3 * i], P[3 * i + 1], P[3 * i + 2]]);
-    if (cl) for (let m = 0; m < 8; m++) pts.push([0, 1, 2].map((c) => (m & 1 ? cl[c] : 0) + (m & 2 ? cl[3 + c] : 0) + (m & 4 ? cl[6 + c] : 0)));
+    const ext = fitPts ? [] : sphereExt(); // [x, y, z, radius]
+    if (fitPts) { pts.length = 0; pts.push(...fitPts); }
+    if (cl && !fitPts) for (let m = 0; m < 8; m++) pts.push([0, 1, 2].map((c) => (m & 1 ? cl[c] : 0) + (m & 2 ? cl[3 + c] : 0) + (m & 4 ? cl[6 + c] : 0)));
     for (const p of pts) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], p[k]); hi[k] = Math.max(hi[k], p[k]); }
+    for (const e of ext) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], e[k] - e[3]); hi[k] = Math.max(hi[k], e[k] + e[3]); }
     C = lo.map((x, k) => (x + hi[k]) / 2); Rs = 1.5;
     for (const p of pts) Rs = Math.max(Rs, Math.hypot(p[0] - C[0], p[1] - C[1], p[2] - C[2]) + 1);
+    for (const e of ext) Rs = Math.max(Rs, Math.hypot(e[0] - C[0], e[1] - C[1], e[2] - C[2]) + e[3] + 0.3);
     const asp = canvas.clientWidth / Math.max(1, canvas.clientHeight);
     D = Rs * 1.05 * Math.hypot(1, 1 / (Math.tan(FOV / 2) * Math.min(1, asp || 1))); fscale = 0;
   }
@@ -368,7 +403,9 @@ export function createViewer(host, opts = {}) {
     const far = (x, y, z) => { m = Math.max(m, (x - C[0]) ** 2 + (y - C[1]) ** 2 + (z - C[2]) ** 2); };
     for (let i = 0; i < n; i++) far(P[3 * i], P[3 * i + 1], P[3 * i + 2]);
     if (cl) for (let k = 0; k < 8; k++) far(...[0, 1, 2].map((c) => (k & 1 ? cl[c] : 0) + (k & 2 ? cl[3 + c] : 0) + (k & 4 ? cl[6 + c] : 0)));
-    return Math.max(Rs, Math.sqrt(m) + 3);
+    let r = Math.sqrt(m) + 3;
+    for (const e of sphereExt()) r = Math.max(r, Math.hypot(e[0] - C[0], e[1] - C[1], e[2] - C[2]) + e[3] + 0.5);
+    return Math.max(Rs, r);
   }
   const proj = () => {
     const Rc = reach(), asp = cw / ch, n = Math.max(0.02 * D, D - 1.1 * Rc), fr = D + 1.1 * Rc, t = Math.tan(FOV / 2), P = new Float32Array(16);
@@ -381,6 +418,25 @@ export function createViewer(host, opts = {}) {
     gl.useProgram(p.p); gl.uniformMatrix3fv(u.uR, false, T); gl.uniform3fv(u.uC, C); gl.uniform1f(u.uD, D); gl.uniformMatrix4fv(u.uP, false, P);
     gl.uniform1f(u.uOrtho, ortho ? 1 : 0); gl.uniform1f(u.uMode, STYLES[style].mode); gl.uniform1f(u.uRs, Rs); gl.uniform1f(u.uFog, STYLES[style].mode ? 0 : 1);
     gl.uniform2f(u.uPx, P[5] * fh * 0.5, 1.5 * fh / ch); gl.uniform3fv(u.uBg, bg); gl.uniform3fv(u.uAcc, ACC); gl.uniform3fv(u.uInk, isDark ? [0.82, 0.84, 0.9] : [0.16, 0.17, 0.2]);
+  }
+  // silhouette of each overlay sphere: a thin screen-width ring on the tangent circle
+  function drawRings(P) {
+    const out = [], T = Math.tan(FOV / 2), w2 = (v) => { const x = v[0], y = v[1], z = v[2] + D; return [R[0] * x + R[3] * y + R[6] * z + C[0], R[1] * x + R[4] * y + R[7] * z + C[1], R[2] * x + R[5] * y + R[8] * z + C[2]]; };
+    for (const s of ovSph) {
+      const c = toView(s.c), d = Math.hypot(...c); if (!ortho && d <= s.r) continue;
+      const w = ortho ? [0, 0, -1] : c.map((x) => x / d), k = ortho ? 0 : 1 - (s.r / d) ** 2, c0 = ortho ? c : c.map((x) => x * k), rho = ortho ? s.r : s.r * Math.sqrt(k);
+      let u = [w[2], 0, -w[0]]; if (Math.hypot(...u) < 1e-3) u = [1, 0, 0]; const ul = Math.hypot(...u); u = u.map((x) => x / ul);
+      const v = [w[1] * u[2] - w[2] * u[1], w[2] * u[0] - w[0] * u[2], w[0] * u[1] - w[1] * u[0]];
+      const hw = 0.9 * (2 * (ortho ? D : -c[2]) * T / canvas.clientHeight), N = 72, a = 0.7;
+      const pt = (th, q) => w2(c0.map((x, m) => x + (rho + q) * (Math.cos(th) * u[m] + Math.sin(th) * v[m])));
+      for (let n = 0; n < N; n++) {
+        const t0 = 2 * Math.PI * n / N, t1 = 2 * Math.PI * (n + 1) / N, A = pt(t0, -hw), B = pt(t0, hw), Cc = pt(t1, -hw), E = pt(t1, hw);
+        for (const p of [A, B, Cc, B, E, Cc]) out.push(...p, -1, ...s.col, a);
+      }
+    }
+    uniforms(PL, P); gl.bindVertexArray(oVao); gl.bindBuffer(gl.ARRAY_BUFFER, oBuf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(out), gl.DYNAMIC_DRAW);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); gl.uniform1f(PL.u.uPt, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, out.length / 8); gl.depthMask(true); gl.disable(gl.BLEND);
   }
   function render() {
     dirty = false; if (lost) return;
@@ -400,9 +456,10 @@ export function createViewer(host, opts = {}) {
       gl.uniform1f(U, 0); gl.depthMask(false); if (nF) gl.drawArrays(gl.TRIANGLES, nL + nP + nPs, nF);
       gl.depthMask(true); gl.disable(gl.BLEND);
     }
+    if (ovSph.length) drawRings(P);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbo); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
     gl.blitFramebuffer(0, 0, fw, fh, 0, 0, cw, ch, gl.COLOR_BUFFER_BIT, gl.LINEAR);
-    gl.bindVertexArray(null); placeLabel();
+    gl.bindVertexArray(null); placeLabel(); viewCbs.forEach((cb) => cb());
   }
   function draw() { if (!dirty) { dirty = true; requestAnimationFrame(render); } }
 
@@ -516,12 +573,13 @@ export function createViewer(host, opts = {}) {
     velT = 0;
     if (moved < 5 && e.type === 'pointerup' && !ptrs.size) {
       const r = rect(), i = pick(e.clientX - r.left, e.clientY - r.top);
+      if (pickCbs.length) { pickCbs.forEach((cb) => cb(i)); return; }
       if (i < 0) sel = e.shiftKey ? sel : []; else if (e.shiftKey) sel = sel.includes(i) ? sel.filter((x) => x !== i) : [...sel, i]; else sel = sel.length === 1 && sel[0] === i ? [] : [i];
       emitSel();
     }
   };
   canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up);
-  canvas.addEventListener('pointerleave', () => { tip.style.display = 'none'; });
+  canvas.addEventListener('pointerleave', () => { tip.style.display = 'none'; if (lastHover >= 0) { lastHover = -1; hoverCbs.forEach((cb) => cb(-1)); } });
   const stacked = matchMedia('(max-width: 960px)');   // the page scrolls there: zoom needs Ctrl (trackpad pinch sends it)
   canvas.addEventListener('wheel', (e) => { if (stacked.matches && !e.ctrlKey) return; e.preventDefault(); glide = 0; zoomBy(Math.exp(Math.max(-100, Math.min(100, e.deltaY)) * 0.0012)); }, { passive: false });
   canvas.addEventListener('dblclick', () => resetView());
@@ -534,6 +592,7 @@ export function createViewer(host, opts = {}) {
     if (hovTimer) return; const r = rect(), x = e.clientX - r.left, y = e.clientY - r.top;
     hovTimer = requestAnimationFrame(() => {
       hovTimer = 0; const i = pick(x, y), f = frames[cur];
+      if (i !== lastHover) { lastHover = i; hoverCbs.forEach((cb) => cb(i)); }
       if (i < 0 || !f) { tip.style.display = 'none'; return; }
       const p = pos(i), F = f.forces && f.forces.length >= 3 * i + 3 ? Math.hypot(f.forces[3 * i], f.forces[3 * i + 1], f.forces[3 * i + 2]) : null;
       tip.textContent = `${SYM[f.numbers[i] - 1] || f.numbers[i]} #${i}  (${p.map((v) => v.toFixed(2)).join(', ')})` + (F === null ? '' : `  |F| ${F.toFixed(3)}`);
@@ -583,6 +642,11 @@ export function createViewer(host, opts = {}) {
     setLoop(b) { loop = !!b; return api; },
     showForces(b) { forces = !!b; built = false; draw(); return api; },
     showCell(b) { cell = !!b; built = false; draw(); return api; },
+    setOverlay(o) { ov = o || null; built = false; draw(); return api; },
+    fitTo(pts) { fitPts = pts && pts.length ? pts : null; touched = false; fit(); built = false; draw(); return api; },
+    onPick: (cb) => { pickCbs.push(cb); return () => (pickCbs = pickCbs.filter((x) => x !== cb)); },
+    onHover: (cb) => { hoverCbs.push(cb); return () => (hoverCbs = hoverCbs.filter((x) => x !== cb)); },
+    onView: (cb) => { viewCbs.push(cb); return () => (viewCbs = viewCbs.filter((x) => x !== cb)); },
     onFrame: (cb) => { frameCbs.push(cb); return () => (frameCbs = frameCbs.filter((x) => x !== cb)); },
   };
   const ro = new ResizeObserver(() => { cw = 0; if (themeKey() !== tkey) readTheme(); if (!touched) fit(); draw(); });

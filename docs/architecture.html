@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How it works · ILMlip</title>
+  <meta name="description" content="Follow the real numbers of the ILMlip S model through a water trimer: edges, element embedding, FiLM, spherical harmonics, products, messages, receptive field, readout and forces.">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/arch/widgets.css">
+  <link rel="stylesheet" href="assets/arch/plots.css">
+  <link rel="stylesheet" href="assets/arch/arch.css">
+  <script src="assets/site.js" defer></script>
+  <script type="module" src="assets/arch/arch.js"></script>
+</head>
+<body>
+  <main class="wide arch">
+    <h1>From atoms to energy, step by step</h1>
+    <div class="bar">
+      <div class="hints" id="hints"></div>
+      <div class="legend" id="legend"></div>
+    </div>
+    <div class="layout">
+      <div class="diagram" id="diagram"></div>
+      <aside class="side">
+        <div class="widget">
+          <div class="viewer" id="viewer" role="region" aria-label="Water trimer viewer">
+            <div class="vlabels" id="vlabels" aria-hidden="true"></div>
+            <div class="vfoot"><span id="pick"></span><span class="vnote" id="vnote"></span></div>
+          </div>
+        </div>
+        <div class="detail" id="detail" aria-live="polite"></div>
+      </aside>
+    </div>
+    <noscript>This page needs JavaScript: it shows the real numbers of the S model for a water trimer.</noscript>
+  </main>
+</body>
+</html>
