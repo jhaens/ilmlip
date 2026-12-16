@@ -1,0 +1,52 @@
+:root {
+  --a-rad: #2a8c8c; --a-ang: #3f6fc0; --a-chem: #8459c4; --a-ten: #c8662a; --a-inv: #6b7380;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --a-rad: #5cc4c4; --a-ang: #7aa2ff; --a-chem: #b48cff; --a-ten: #f09a5e; --a-inv: #aab2bf;
+  }
+}
+.w-rad { --cat: var(--a-rad); } .w-ang { --cat: var(--a-ang); } .w-chem { --cat: var(--a-chem); }
+.w-ten { --cat: var(--a-ten); } .w-inv { --cat: var(--a-inv); }
+
+.w-block { display: inline-block; font: 12px/1.3 var(--sans); color: var(--muted); max-width: 100%; }
+.w-title { color: var(--fg); font-weight: 600; margin: 0 0 4px; }
+.w-cap { margin: 4px 0 0; color: var(--muted); font-size: 11.5px; }
+.w-wrap { overflow-x: auto; display: grid; grid-template-columns: auto auto; gap: 2px 4px; align-items: center; }
+.w-cl, .w-rl { display: grid; font-size: 9.5px; color: var(--faint); line-height: 1; }
+.w-cl { grid-column: 2; text-align: center; }
+.w-cl span { overflow: visible; white-space: nowrap; }
+.w-rl { grid-column: 1; text-align: right; align-items: center; }
+.w-cells {
+  display: grid; gap: 1px; padding: 2px; width: max-content;
+  background: color-mix(in srgb, var(--cat, var(--faint)) 13%, var(--bg)); border-radius: 6px;
+}
+.w-cells i {
+  display: block; width: var(--cell); height: var(--cell); border-radius: 1.5px; transition: transform .1s ease-out;
+}
+.w-cells i.empty { background: none; }
+.w-cells i.hl, .w-cells i:hover { transform: scale(1.7); position: relative; z-index: 2; border-radius: 2px; box-shadow: 0 2px 6px rgba(0,0,0,.35); }
+
+.w-stair { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.w-stair .w-row { display: flex; align-items: center; gap: 6px; }
+.w-stair .w-lab { width: 3.4em; white-space: nowrap; text-align: right; font: 11px var(--mono); color: var(--faint); }
+
+.w-svg { display: block; width: 100%; height: auto; font: 12px var(--sans); overflow: visible; }
+.w-svg text { fill: var(--muted); }
+.w-svg .ax { stroke: var(--faint); stroke-width: 1; opacity: .55; fill: none; }
+.w-svg .grid { stroke: color-mix(in srgb, var(--fg) 7%, transparent); stroke-width: 1; }
+.w-svg .mk { stroke: var(--fg); stroke-dasharray: 4 3; stroke-width: 1; opacity: .6; }
+.w-svg .bar { fill: var(--cat, var(--a-inv)); }
+.w-svg .bar.neg { opacity: .55; }
+.w-svg .bar:hover { opacity: .8; }
+.w-svg .hit { fill: transparent; }
+
+.w-mat { position: relative; display: inline-block; max-width: 100%; line-height: 0; border-radius: 6px; overflow: hidden; }
+.w-mat canvas { display: block; max-width: 100%; }
+.w-mat .hl { position: absolute; pointer-events: none; background: color-mix(in srgb, #fff 35%, transparent); mix-blend-mode: overlay; }
+
+.w-tip {
+  position: fixed; z-index: 1000; pointer-events: none; padding: 4px 8px; border-radius: 6px;
+  font: 12px/1.35 var(--mono); color: var(--fg); background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(8px);
+  box-shadow: 0 6px 20px -4px rgba(0,0,0,.25); white-space: pre; display: none;
+}
