@@ -32,7 +32,7 @@ jobs:
         run: gh release download v1.0 -R jhaens/ilmlip-models -p models.json -D _models --clobber
       - name: Cache the checkpoints
         id: ckpt
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: _models
           key: ckpt-${{ hashFiles('_models/models.json', 'docs/assets/playground/models/manifest.json') }}
@@ -47,7 +47,7 @@ jobs:
       - run: python3 docs/check_models.py ckpt _models
       - name: Cache the exported models
         id: adv
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             docs/assets/playground/advanced
