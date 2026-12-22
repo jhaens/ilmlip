@@ -2358,7 +2358,11 @@ template <typename T> struct Engine {
           }
           if (t0) clk[2] = now();
         }
-        // LAST: the last layer, the features, the readout, the last layer's gradient
+        // LAST: the last layer, the features, the readout, the last layer's gradient. mode 3 (prepare)
+        // stops here: it leaves the same act/nact/geo/dvec/Abuf/Ibuf state as mode 1, for an external
+        // features+readout (e.g. on the GPU) to produce hs/gx for a later mode 2 (finish) call -- without
+        // paying for this block twice, once in features() and again in finish(), as mode 1 then mode 2 do.
+        if (mode != 3) {
         const int tl = L - 1;
         const Layer& LL = lay[tl];
 #pragma omp for schedule(dynamic, 1)
@@ -2446,8 +2450,9 @@ template <typename T> struct Engine {
             if (gate) gate_back(tl, fgate[size_t(tl) * n + i], A, gAbuf[tl].data() + size_t(i) * LL.asz, 0.0);
           }
         }
+        }  // mode != 3
         if (t0) clk[3] = now();
-        if (mode != 1) {
+        if (mode != 1 && mode != 3) {
           // BACK: layers L-2 .. 0
           for (int t = L - 2; t >= 0; --t) {
 #pragma omp for schedule(dynamic, chunk)
@@ -2487,7 +2492,7 @@ template <typename T> struct Engine {
       }
     }
     if (!err.empty()) throw std::runtime_error(err);
-    if (mode == 1) return 0;
+    if (mode == 1 || mode == 3) return 0;
     clk[5] = now();
     for (int k = 0; k < 5; ++k) timers[k] += clk[k + 1] - clk[k];
     double E = 0.0;
@@ -2592,6 +2597,24 @@ int vv_features_f64(void* h, int n, const double* pos, const int32_t* mu, const 
   int64_t nb;
   return split<double>(h, 1, n, pos, mu, off, cj, csh, rev, x, nullptr, nullptr, &e, nullptr, nullptr, v, &nb, nthreads,
                        err, len);
+}
+// Like features(), but stops before the last layer instead of after it: it leaves the same
+// act/nact/geo/dvec/Abuf/Ibuf state as features(), for an external features+readout (e.g. on the GPU)
+// to supply hs/gx to finish() without cpu_engine paying for the last layer's forward twice -- once in
+// features(), again in finish() -- as the features()+finish() split does today.
+int vv_prepare_f32(void* h, int n, const double* pos, const int32_t* mu, const int64_t* off, const int32_t* cj,
+                   const double* csh, const int32_t* rev, int nthreads, char* err, int len) {
+  double e, v[9];
+  int64_t nb;
+  return split<float>(h, 3, n, pos, mu, off, cj, csh, rev, nullptr, nullptr, nullptr, &e, nullptr, nullptr, v, &nb,
+                      nthreads, err, len);
+}
+int vv_prepare_f64(void* h, int n, const double* pos, const int32_t* mu, const int64_t* off, const int32_t* cj,
+                   const double* csh, const int32_t* rev, int nthreads, char* err, int len) {
+  double e, v[9];
+  int64_t nb;
+  return split<double>(h, 3, n, pos, mu, off, cj, csh, rev, nullptr, nullptr, nullptr, &e, nullptr, nullptr, v, &nb,
+                       nthreads, err, len);
 }
 int vv_finish_f32(void* h, int n, const double* pos, const int32_t* mu, const int64_t* off, const int32_t* cj,
                   const double* csh, const int32_t* rev, const float* hs, const float* gx, double* energy,

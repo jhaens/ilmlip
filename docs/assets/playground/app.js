@@ -406,7 +406,8 @@
     const els = (s.elements || []).map(sym);
     const pbc = (s.pbc || []).every(Boolean) ? "periodic" : (s.pbc || []).some(Boolean) ? "partly periodic" : "non-periodic";
     const cell = s.cell && s.cell.length >= 9 ? [0, 1, 2].map((i) => Math.hypot(s.cell[3 * i], s.cell[3 * i + 1], s.cell[3 * i + 2])) : null;
-    $("s-info").textContent = `${s.formula}, ${s.n} atom${s.n === 1 ? "" : "s"}, ${pbc}${cell && cell.some((c) => c > 0) ? `, cell ${cell.map((c) => c.toFixed(2)).join(" × ")} Å` : ""}${s.primitive ? ", primitive cell" : ""}`;
+    const formulaHtml = esc(s.formula).replace(/(\d+)/g, "<sub>$1</sub>");
+    $("s-info").innerHTML = `${formulaHtml}, ${s.n} atom${s.n === 1 ? "" : "s"}, ${pbc}${cell && cell.some((c) => c > 0) ? `, cell ${cell.map((c) => c.toFixed(2)).join(" × ")} Å` : ""}${s.primitive ? ", primitive cell" : ""}`;
     S.elements = els;
     $("s-note").textContent = s.note || "";
     checkSupport();
@@ -474,14 +475,14 @@
     const f0 = S.initial;
     if (!f0 || p.length !== 3 * f0.numbers.length) return;
     const undo = S.undo ?? [];
-    if (await applyStruct({ ...f0, positions: Float64Array.from(p) })) { S.undo = [...undo, f0].slice(-50); $("s-info").textContent += " (edited)"; updateHash(); }
+    if (await applyStruct({ ...f0, positions: Float64Array.from(p) })) { S.undo = [...undo, f0].slice(-50); $("s-info").innerHTML += " (edited)"; updateHash(); }
     else S.viewer?.setFrames([f0], true);
   }
   async function undoEdit() {
     const f = S.undo?.at(-1);
     if (!f || S.running) return;
     const rest = S.undo.slice(0, -1);
-    if (await applyStruct(f)) { S.undo = rest; if (rest.length) $("s-info").textContent += " (edited)"; updateHash(); }
+    if (await applyStruct(f)) { S.undo = rest; if (rest.length) $("s-info").innerHTML += " (edited)"; updateHash(); }
   }
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z" && !e.target.closest?.("input, textarea, select, [contenteditable]") && S.undo?.length) { e.preventDefault(); undoEdit(); }
@@ -518,7 +519,7 @@
     setStatus(lookup ? "Looking up…" : "Building…");
     const ok = await loadStructure({ source: "build", spec: lookup ? { ...spec, args: { ...spec.args, lookup: true } } : spec });
     if (ok) S.buildSpec = spec;
-    if (my === S.bseq) setStatus(ok ? `Done: ${$("s-info").textContent}` : S.needLookup ? "Press the button to fetch it online." : `Failed: ${($("error").querySelector("strong")?.textContent || "see the message").slice(0, 100)}`);
+    if (my === S.bseq) setStatus(ok ? "Building done." : S.needLookup ? "Press the button to fetch it online." : `Failed: ${($("error").querySelector("strong")?.textContent || "see the message").slice(0, 100)}`);
     updateHash();
   }
   function buildSpec() {
@@ -944,7 +945,7 @@
     if (S.nframes > 1) { S.follow = true; syncFrame(S.nframes - 1); }
     if (S.runTask === "relax" && S.params.relax.cell && S.last?.pbc?.every(Boolean) && !(S.struct?.pbc || []).every(Boolean)) {
       const c = S.last.cell;
-      $("s-info").textContent = $("s-info").textContent.replace(/non-periodic|partly periodic/, "periodic").replace(/, cell .*? Å/, `, cell ${[0, 1, 2].map((i) => Math.hypot(c[3 * i], c[3 * i + 1], c[3 * i + 2]).toFixed(2)).join(" × ")} Å`);
+      $("s-info").innerHTML = $("s-info").innerHTML.replace(/non-periodic|partly periodic/, "periodic").replace(/, cell .*? Å/, `, cell ${[0, 1, 2].map((i) => Math.hypot(c[3 * i], c[3 * i + 1], c[3 * i + 2]).toFixed(2)).join(" × ")} Å`);
     }
     if (S.runTask === "vibrations") showVib(S.vibResult);
     if (S.runTask === "eos") showEos(S.eosResult);
