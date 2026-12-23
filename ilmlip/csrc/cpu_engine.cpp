@@ -1,21 +1,23 @@
 // ilmlip on the CPU: energy, forces and virial of one structure per call.
 //
 // The torch model's descriptor and readout by hand, forward and backward, over a Verlet candidate
-// list (every pair within rcut + skin, both directions).  One call runs these stages over the
-// atoms (OpenMP):
+// list (every pair within rcut + skin, both directions).  One call runs these stages over chunks
+// of atoms (OpenMP):
 //   PRE    candidates inside rcut, ZBL, layer 0's density and products, the next message
 //   MID    layers 1 .. L-2 from the neighbours' messages (L > 2 only)
-//   LAST   the last layer's density and products, the features, the readout MLP forward and backward
-//   BACK   layers L-2 .. 0: message gradients gathered from the neighbours through reverse bonds
+//   LAST   the last layer's density and products, the features, the readout MLP forward and backward,
+//          back through the last layer's bonds
+//   BACK   layers L-2 .. 0: an atom's message gradient gathered from the chunks, back to its bonds
 //   FORCE  forces from dE/d(bond) of an atom's bonds and of their reverses; virial
 //
 // Bounds (model.py): each layer's bond sums are gated by one factor per atom (PRE, MID, LAST; BACK takes the
 // factor's derivative, and layer 0's also through the back-flow), the features may be squashed before the
 // readout, and the learned energy is switched off by the atom's ZBL energy (FILTER, LAST).
 //
-// Layer 0 is summed per neighbour species, so a bond costs one outer product.  Nothing is
-// scattered: a neighbour gathers what flows to it through the reverse bond.  Bond vectors are
-// formed in double precision; forces and virial accumulate in double.
+// Layer 0 is summed per neighbour species, so a bond costs one outer product.  An atom's bonds add
+// to their neighbours' message gradients in rows of the chunk's own (its halo), so threads never
+// write to the same rows.  Bond vectors are formed in double precision; forces and virial
+// accumulate in double.
 //
 // A layer's products work on Blocks (layer 0: one per channel group of a tapered model).  Radial
 // weights per ordered pair of species (FiLM, back-flow) are tables made when a structure first has
@@ -24,6 +26,8 @@
 // Built by ilmlip/cpu.py with g++ -O3 -march=native -fopenmp (GCC >= 8).
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -45,102 +49,299 @@
 
 namespace {
 
-// SIMD vectors: u is the same vector at an element's alignment, for loads and stores anywhere.
+// SIMD vectors of 64 (AVX-512) or 32 bytes, and halves of them (AVX-512 only: rows of few channels).  u is the
+// same vector at an element's alignment, for loads and stores anywhere.
 // GCC 8 copies 32 bytes through the stack in two halves, so each load waits for its store.
-template <typename T> struct Simd;
-template <> struct Simd<float> {
-  typedef float v __attribute__((vector_size(32)));
+typedef float V8f __attribute__((vector_size(32)));
+typedef double V4d __attribute__((vector_size(32)));
+template <typename V> struct Lanes;
+template <> struct Lanes<V8f> {
+  typedef float T;
   typedef float u __attribute__((vector_size(32), aligned(4), may_alias));
-  static constexpr int W = 8;
+  static constexpr int N = 8;
+};
+template <> struct Lanes<V4d> {
+  typedef double T;
+  typedef double u __attribute__((vector_size(32), aligned(8), may_alias));
+  static constexpr int N = 4;
+};
+template <typename T> struct Simd;
+#ifdef __AVX512F__
+typedef float V16f __attribute__((vector_size(64)));
+typedef double V8d __attribute__((vector_size(64)));
+template <> struct Lanes<V16f> {
+  typedef float T;
+  typedef float u __attribute__((vector_size(64), aligned(4), may_alias));
+  static constexpr int N = 16;
+};
+template <> struct Lanes<V8d> {
+  typedef double T;
+  typedef double u __attribute__((vector_size(64), aligned(8), may_alias));
+  static constexpr int N = 8;
+};
+template <> struct Simd<float> {
+  typedef V16f v;
+  typedef V8f h;
 };
 template <> struct Simd<double> {
-  typedef double v __attribute__((vector_size(32)));
-  typedef double u __attribute__((vector_size(32), aligned(8), may_alias));
-  static constexpr int W = 4;
+  typedef V8d v;
+  typedef V4d h;
 };
-template <typename T> using vec = typename Simd<T>::v;
+constexpr int VREGS = 32;
+#else
+template <> struct Simd<float> {
+  typedef V8f v;
+  typedef V8f h;
+};
+template <> struct Simd<double> {
+  typedef V4d v;
+  typedef V4d h;
+};
+#ifdef __wasm__
+constexpr int VREGS = 8;                           // 16 registers of 16 bytes
+#else
+constexpr int VREGS = 16;
+#endif
+#endif
+#define INLINE inline __attribute__((always_inline))
 
-template <typename T> inline vec<T> ld(const T* p) {
-  return *reinterpret_cast<const typename Simd<T>::u*>(p);
+template <typename V> INLINE V ld(const typename Lanes<V>::T* p) {
+  return *reinterpret_cast<const typename Lanes<V>::u*>(p);
 }
-template <typename T> inline void st(T* p, vec<T> x) {
-  *reinterpret_cast<typename Simd<T>::u*>(p) = x;
+template <typename V> INLINE void st(typename Lanes<V>::T* p, V x) {
+  *reinterpret_cast<typename Lanes<V>::u*>(p) = x;
 }
-template <typename T> inline vec<T> splat(T s) { return vec<T>{} + s; }
-inline float hsum(vec<float> x) {
-  float s = x[0];
-  for (int k = 1; k < Simd<float>::W; ++k) s += x[k];
-  return s;
-}
-inline double hsum(vec<double> x) {
-  double s = x[0];
-  for (int k = 1; k < Simd<double>::W; ++k) s += x[k];
-  return s;
-}
+template <typename V> INLINE V splat(typename Lanes<V>::T s) { return s - V{}; }  // s + 0 is not s for s = -0: an addition
+template <typename V> INLINE void inc(typename Lanes<V>::T* p, V x) { st<V>(p, ld<V>(p) + x); }
 
-// the same sums as a tree: fewer dependent additions, other rounding
-inline float hsum_tree(vec<float> x) {
+// horizontal sums, as a tree
 #ifdef __AVX__
+INLINE float hsum(V8f x) {
   __m128 s = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
   s = _mm_add_ps(s, _mm_movehl_ps(s, s));
   return _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
-#else
-  return hsum(x);
-#endif
 }
-inline double hsum_tree(vec<double> x) {
-#ifdef __AVX__
+INLINE double hsum(V4d x) {
   __m128d s = _mm_add_pd(_mm256_castpd256_pd128(x), _mm256_extractf128_pd(x, 1));
   return _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)));
-#else
-  return hsum(x);
-#endif
 }
+#else
+template <typename V> INLINE typename Lanes<V>::T hsum(V x) {
+  constexpr int N = Lanes<V>::N;
+  typename Lanes<V>::T s[N];
+  for (int k = 0; k < N; ++k) s[k] = x[k];
+  for (int m = N / 2; m > 0; m /= 2)
+    for (int k = 0; k < m; ++k) s[k] += s[k + m];
+  return s[0];
+}
+#endif
+#ifdef __AVX512F__
+INLINE V8f fold(V16f x) {
+  return _mm256_add_ps(_mm512_castps512_ps256(x), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(x), 1)));
+}
+INLINE V4d fold(V8d x) { return _mm256_add_pd(_mm512_castpd512_pd256(x), _mm512_extractf64x4_pd(x, 1)); }
+INLINE float hsum(V16f x) { return hsum(fold(x)); }
+INLINE double hsum(V8d x) { return hsum(fold(x)); }
+#endif
+// out[k] = the sum of x[k], k < n
+#ifdef __AVX__
+INLINE V8f fold(V8f x) { return x; }
+INLINE V4d fold(V4d x) { return x; }
+INLINE void hsum4(V8f a, V8f b, V8f c, V8f d, float* out) {
+  const __m256 s = _mm256_hadd_ps(_mm256_hadd_ps(a, b), _mm256_hadd_ps(c, d));
+  _mm_storeu_ps(out, _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1)));
+}
+INLINE void hsum4(V4d a, V4d b, V4d c, V4d d, double* out) {
+  const __m256d x = _mm256_hadd_pd(a, b), y = _mm256_hadd_pd(c, d);
+  _mm256_storeu_pd(out, _mm256_add_pd(_mm256_permute2f128_pd(x, y, 0x20), _mm256_permute2f128_pd(x, y, 0x31)));
+}
+template <typename V> INLINE void hsums(const V* x, int n, typename Lanes<V>::T* out) {
+  int k = 0;
+  for (; k + 4 <= n; k += 4) hsum4(fold(x[k]), fold(x[k + 1]), fold(x[k + 2]), fold(x[k + 3]), out + k);
+  for (; k < n; ++k) out[k] = hsum(x[k]);
+}
+#else
+template <typename V> INLINE void hsums(const V* x, int n, typename Lanes<V>::T* out) {
+  for (int k = 0; k < n; ++k) out[k] = hsum(x[k]);
+}
+#endif
 
-inline vec<float> vsqrt(vec<float> x) {
-#ifdef __AVX__
-  return _mm256_sqrt_ps(x);
-#else
-  for (int k = 0; k < Simd<float>::W; ++k) x[k] = std::sqrt(x[k]);
+template <typename V> INLINE V vsqrt(V x) {
+  for (int k = 0; k < Lanes<V>::N; ++k) x[k] = std::sqrt(x[k]);
   return x;
-#endif
 }
-inline vec<double> vsqrt(vec<double> x) {
 #ifdef __AVX__
-  return _mm256_sqrt_pd(x);
-#else
-  for (int k = 0; k < Simd<double>::W; ++k) x[k] = std::sqrt(x[k]);
-  return x;
+template <> INLINE V8f vsqrt(V8f x) { return _mm256_sqrt_ps(x); }
+template <> INLINE V4d vsqrt(V4d x) { return _mm256_sqrt_pd(x); }
 #endif
-}
+#ifdef __AVX512F__
+template <> INLINE V16f vsqrt(V16f x) { return _mm512_sqrt_ps(x); }
+template <> INLINE V8d vsqrt(V8d x) { return _mm512_sqrt_pd(x); }
+#endif
 
 inline int64_t round_up(int64_t n, int64_t m) { return (n + m - 1) / m * m; }
 
 // exp, float: Cephes' expf (range reduction by ln 2, degree-6 polynomial), < 2 ulp
-inline vec<float> vexp(vec<float> x) {
-  typedef int32_t vi __attribute__((vector_size(32)));
-  const vec<float> hi = splat(88.3762626647949f), lo = splat(-87.3365447504f);
+template <typename V, typename VI> INLINE V vexpf(V x) {
+  const V hi = splat<V>(88.3762626647949f), lo = splat<V>(-87.3365447504f);
   x = x < hi ? x : hi;
   x = x > lo ? x : lo;
   const float magic = 12582912.0f;                 // 1.5 * 2^23: rounds to an integer
-  vec<float> t = x * 1.44269504088896341f + magic;
-  vec<float> n = t - magic;
-  vec<float> r = x - n * 0.693359375f;
+  V t = x * 1.44269504088896341f + magic;
+  V n = t - magic;
+  V r = x - n * 0.693359375f;
   r = r - n * -2.12194440e-4f;
-  vec<float> p = splat(1.9875691500E-4f);
+  V p = splat<V>(1.9875691500E-4f);
   p = p * r + 1.3981999507E-3f;
   p = p * r + 8.3334519073E-3f;
   p = p * r + 4.1665795894E-2f;
   p = p * r + 1.6666665459E-1f;
   p = p * r + 5.0000001201E-1f;
-  vec<float> y = p * (r * r) + r + 1.0f;
-  vi bits = ((vi)t - 0x4B400000 + 127) << 23;      // 2^n
-  return y * (vec<float>)bits;
+  V y = p * (r * r) + r + 1.0f;
+  VI bits = ((VI)t - 0x4B400000 + 127) << 23;      // 2^n
+  return y * (V)bits;
 }
-inline vec<double> vexp(vec<double> x) {
-  for (int k = 0; k < Simd<double>::W; ++k) x[k] = std::exp(x[k]);
+typedef int32_t V8i __attribute__((vector_size(32)));
+INLINE V8f vexp(V8f x) { return vexpf<V8f, V8i>(x); }
+#ifdef __AVX512F__
+typedef int32_t V16i __attribute__((vector_size(64)));
+INLINE V16f vexp(V16f x) { return vexpf<V16f, V16i>(x); }
+#endif
+template <typename V> INLINE V vexpd(V x) {
+  for (int k = 0; k < Lanes<V>::N; ++k) x[k] = std::exp(x[k]);
   return x;
 }
+INLINE V4d vexp(V4d x) { return vexpd(x); }
+#ifdef __AVX512F__
+INLINE V8d vexp(V8d x) { return vexpd(x); }
+#endif
+
+// the sum of a[k] b[k] in double precision (n: a multiple of 4 or 8 is fastest)
+inline double dot(const float* a, const float* b, size_t n) {
+  double s = 0.0;
+  size_t k = 0;
+#ifdef __AVX512F__
+  __m512d x = _mm512_setzero_pd(), y = x;
+  for (; k + 16 <= n; k += 16) {
+    x = _mm512_fmadd_pd(_mm512_cvtps_pd(_mm256_loadu_ps(a + k)), _mm512_cvtps_pd(_mm256_loadu_ps(b + k)), x);
+    y = _mm512_fmadd_pd(_mm512_cvtps_pd(_mm256_loadu_ps(a + k + 8)), _mm512_cvtps_pd(_mm256_loadu_ps(b + k + 8)), y);
+  }
+  s = hsum(V8d(_mm512_add_pd(x, y)));
+#elif defined(__AVX__)
+  __m256d x = _mm256_setzero_pd(), y = x;
+  for (; k + 8 <= n; k += 8) {
+    x = _mm256_add_pd(x, _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(a + k)), _mm256_cvtps_pd(_mm_loadu_ps(b + k))));
+    y = _mm256_add_pd(y, _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(a + k + 4)), _mm256_cvtps_pd(_mm_loadu_ps(b + k + 4))));
+  }
+  s = hsum(V4d(_mm256_add_pd(x, y)));
+#endif
+  for (; k < n; ++k) s += double(a[k]) * double(b[k]);
+  return s;
+}
+inline double dot(const double* a, const double* b, size_t n) {
+  constexpr int N = Lanes<Simd<double>::v>::N;
+  using V = Simd<double>::v;
+  V x{}, y{};
+  size_t k = 0;
+  for (; k + 2 * N <= n; k += 2 * N) {
+    x += ld<V>(a + k) * ld<V>(b + k);
+    y += ld<V>(a + k + N) * ld<V>(b + k + N);
+  }
+  double s = hsum(V(x + y));
+  for (; k < n; ++k) s += a[k] * b[k];
+  return s;
+}
+
+// Small matrix products, C[m][:] (+)= sum_k a_m[k] B[k][:], C and B rows of NV vectors, the sums in registers.
+// The rows of A are given one by one (ROWS) or are neighbours in memory, a_m[k] = a[k as + m] (COLS).
+// Few sums are split into U parts, added up at the end (the latency of an addition).
+enum Mode { ROWS, COLS };
+template <typename V, int M, int NV, Mode MD>
+void small_kernel(int K, const typename Lanes<V>::T* const* ar, int64_t as, const typename Lanes<V>::T* B, int64_t bs,
+                  typename Lanes<V>::T* const* cr, bool add) {
+  using T = typename Lanes<V>::T;
+  constexpr int N = Lanes<V>::N, U = M * NV <= 2 ? 4 : M * NV <= 4 ? 2 : 1;
+  V acc[U][M][NV];
+#pragma GCC unroll 4
+  for (int u = 0; u < U; ++u)
+#pragma GCC unroll 16
+    for (int m = 0; m < M; ++m)
+#pragma GCC unroll 4
+      for (int n = 0; n < NV; ++n) acc[u][m][n] = V{};
+  const T* a[M];
+#pragma GCC unroll 16
+  for (int m = 0; m < M; ++m) a[m] = MD == ROWS ? ar[m] : nullptr;
+  const T* a0 = ar[0];
+  auto step = [&](int u) __attribute__((always_inline)) {
+    V b[NV];
+#pragma GCC unroll 4
+    for (int n = 0; n < NV; ++n) b[n] = ld<V>(B + n * N);
+#pragma GCC unroll 16
+    for (int m = 0; m < M; ++m) {
+      const V s = splat<V>(MD == ROWS ? *a[m]++ : a0[m]);
+#pragma GCC unroll 4
+      for (int n = 0; n < NV; ++n) acc[u][m][n] += s * b[n];
+    }
+    B += bs;
+    a0 += as;
+  };
+  int k = 0;
+  for (; k + U <= K; k += U) {
+#pragma GCC unroll 4
+    for (int u = 0; u < U; ++u) step(u);
+  }
+  if (U > 1)
+    for (; k < K; ++k) step(0);
+#pragma GCC unroll 16
+  for (int m = 0; m < M; ++m)
+#pragma GCC unroll 4
+    for (int n = 0; n < NV; ++n) {
+      V s = acc[0][m][n];
+      if (U == 2) s += acc[1 % U][m][n];
+      if (U == 4) s = (s + acc[1 % U][m][n]) + (acc[2 % U][m][n] + acc[3 % U][m][n]);
+      if (add) s += ld<V>(cr[m] + n * N);
+      st<V>(cr[m] + n * N, s);
+    }
+}
+constexpr int MAXM = VREGS == 32 ? 12 : VREGS == 16 ? 8 : 4;         // rows per call
+constexpr int max_rows(int nv) {
+  return VREGS == 32 ? (nv == 1 ? 12 : nv == 2 ? 8 : nv == 3 ? 7 : 6)
+                     : VREGS == 16 ? (nv == 1 ? 8 : nv == 2 ? 5 : nv == 3 ? 4 : 3) : (nv == 1 ? 4 : nv == 2 ? 2 : 1);
+}
+template <typename V> struct Small {
+  using T = typename Lanes<V>::T;
+  typedef void (*Fn)(int, const T* const*, int64_t, const T*, int64_t, T* const*, bool);
+  template <Mode MD> static Fn pick(int m, int nv) {
+    switch (nv) {
+      case 1: return rows<1, MD, 1>(m);
+      case 2: return rows<2, MD, 1>(m);
+      case 3: return rows<3, MD, 1>(m);
+      default: return rows<4, MD, 1>(m);
+    }
+  }
+  template <int NV, Mode MD, int M> static Fn rows(int m) {
+    if constexpr (M < max_rows(NV))
+      return m == M ? &small_kernel<V, M, NV, MD> : rows<NV, MD, M + 1>(m);
+    else
+      return &small_kernel<V, M, NV, MD>;
+  }
+  // M rows of nv vectors: a tile at a time.  COLS: ar[0] is the first row, the others follow in memory
+  template <Mode MD>
+  static void run(int M, int nv, int K, const T* const* ar, int64_t as, const T* B, int64_t bs, T* const* cr, bool add) {
+    constexpr int N = Lanes<V>::N;
+    for (int n0 = 0; n0 < nv; n0 += 4) {
+      const int nn = std::min(4, nv - n0), mx = max_rows(nn), parts = (M + mx - 1) / mx;
+      T* c[MAXM];
+      for (int p = 0, m0 = 0; p < parts; ++p) {
+        const int mm = (M - m0 + parts - p - 1) / (parts - p);
+        for (int m = 0; m < mm; ++m) c[m] = cr[m0 + m] + n0 * N;
+        const T* first = ar[0] + m0;
+        pick<MD>(mm, nn)(K, MD == ROWS ? ar + m0 : &first, as, B + n0 * N, bs, c, add);
+        m0 += mm;
+      }
+    }
+  }
+};
 
 // compile-time vector counts: f(integral_constant<int, n>) for common n, 0 = any n
 template <typename F> inline void dispatch(int n, F&& f) {
@@ -154,39 +355,19 @@ template <typename F> inline void dispatch(int n, F&& f) {
     default: f(std::integral_constant<int, 0>()); return;
   }
 }
-template <typename F> inline void dispatch_l(int n, F&& f) {
-  switch (n) {
-    case 2: f(std::integral_constant<int, 2>()); return;
-    case 3: f(std::integral_constant<int, 3>()); return;
-    default: f(std::integral_constant<int, 0>()); return;
-  }
-}
-template <typename F> inline void dispatch_q(int n, F&& f) {
-  switch (n) {
-    case 1: f(std::integral_constant<int, 1>()); return;
-    case 2: f(std::integral_constant<int, 2>()); return;
-    case 3: f(std::integral_constant<int, 3>()); return;
-    default: f(std::integral_constant<int, 0>()); return;
-  }
-}
 // f(integral_constant<int, i>) for 0 <= i < N
-template <int N, int K = 0, typename F> inline void select(int i, F&& f) {
+template <int N, int K = 0, typename F> INLINE void with_const(int i, F&& f) {
   if constexpr (K < N) {
     if (i == K)
       f(std::integral_constant<int, K>());
     else
-      select<N, K + 1>(i, f);
+      with_const<N, K + 1>(i, f);
   }
 }
-constexpr int isqrt(int n) {
-  int r = 0;
-  while ((r + 1) * (r + 1) <= n) ++r;
-  return r;
-}
+constexpr int LMAX_SH = 6;                         // largest degree of the harmonics
 constexpr int MAXNV = 16;                          // vectors per channel row, any-size path
-constexpr int MAXNL = 8;                           // radial l channels, any-size path
+constexpr int MAXNL = LMAX_SH + 1;                 // radial degrees
 constexpr int MAXG = 8;                            // reduction rows per weight group
-constexpr int MAXQ = 16;                           // vectors of radial functions or harmonics
 
 // 64-byte aligned buffer
 template <typename T> struct Buf {
@@ -252,7 +433,6 @@ constexpr int64_t VERSION = 5;
 template <typename N> inline N cst(double v);
 template <> inline double cst<double>(double v) { return v; }
 
-constexpr int LMAX_SH = 6;
 
 // The real harmonics of model.angular for the unit vector (X, Y, Z), with any number type N
 // that has +, - and * (here: polynomials, below): F_lm P_l^(|m|)(Z) Re/Im (X + iY)^|m|.
@@ -392,18 +572,11 @@ inline void repulsion(double r, double zi, double zj, double rmax, double* e, do
 }
 
 template <typename T> struct Engine {
-  static constexpr int W = Simd<T>::W;
-#ifdef __wasm__
-#ifndef WMR
-#define WMR 6
-#endif
-  static constexpr int MR = WMR;                   // GEMM register block: MR rows x NR columns; WebAssembly has
-  static constexpr int NR = W;                     // 16 vector registers: 12 accumulators + 2 more fit
-#else
-  static constexpr int MR = 6;
-  static constexpr int NR = 2 * W;
-#endif
-  using V = vec<T>;
+  using V = typename Simd<T>::v;                   // a vector, and half of one with AVX-512 (else the same)
+  using H = typename Simd<T>::h;
+  static constexpr int W = Lanes<V>::N, HN = Lanes<H>::N;
+  static constexpr int MR = 6;                     // GEMM register block: MR rows x NR columns; WebAssembly has
+  static constexpr int NR = VREGS == 8 ? W : 2 * W;  // 16 registers of 16 bytes: 12 sums + 2 more fit
 
   struct Term {                                    // P[o] += cg P[a] P[b]
     int a, b, o;
@@ -420,11 +593,8 @@ template <typename T> struct Engine {
   // a product basis on C channels, with the radial weights of its density
   struct Block {
     int C = 0, Cp = 0, NV = 0, lo = 0;             // channels, padded, vectors per row, first channel
+    bool half = false;                             // rows of one half vector
     int nbase = 0, nrows = 0, nl = 0;              // rows of A, rows of P, radial degrees
-    // offsets in a pair table of the radial weights per ordered pair (chem inside):
-    // R[l][:] = sum_q g_q tab[pC + (l nb + q) Cp + :], dE/dg += dE/dR[l][c] tab[pQ + (l C + c) nbp + :]
-    size_t pC = 0, pQ = 0;
-    int lnew = -1;                                 // layer 0: degrees above lnew are in no earlier block
     std::vector<Term> terms;                       // sorted by output row
     std::vector<int> grp;                          // terms of one output row: [grp[g], grp[g + 1])
     std::vector<int> use_off;                      // per row: its uses [use_off[x], use_off[x + 1])
@@ -439,21 +609,28 @@ template <typename T> struct Engine {
     // messages (t >= 1)
     int nI = 0;
     bool bf = false;                               // without the reverse bond's order-1 object
-    std::vector<int> reduce_blk, reduce_from, reduce_to;  // reduction rows: block, row -> I[tgt]
-    std::vector<size_t> red_off, redT_off;         // where each row's weights start
-    Buf<T> redW;                                   // per row [C_{t-1}][Cp]
-    Buf<T> redWT;                                  // per row [C][Cp_{t-1}]
-    std::vector<int> rg_off, rg_f;                 // reduction rows sharing one weight (by M)
-    std::vector<int> rg_blk;                       // groups of block b: [rg_blk[b], rg_blk[b + 1])
+    // the reduction I[to[m]][:] = sum over sources and channels of P[from[m]][c] W[c][:], every source of the same
+    // message rows in one product: their channels side by side as K columns
+    struct Source {
+      int blk, col, from[MAXG];                    // block of layer t-1, first column, its row for every m
+    };
+    struct Reduce {
+      int M = 0, K = 0, Kp = 0, to[MAXG];          // message rows, columns, padded; the rows
+      size_t cat = 0;                              // its columns' place in the scratch, [M][Kp + W]
+      std::vector<Source> src;                     // by block
+      Buf<T> Wf, Wb;                               // [K][Cp], [C][Kp]
+    };
+    std::vector<Reduce> red;
+    size_t catsz = 0;
     std::vector<YTerm> yt;                         // sorted by output row
-    std::vector<YTerm> ytr;                        // with bf: sorted by message row,
-    std::vector<int> yr_off;                       // those of row r: [yr_off[r], yr_off[r + 1])
   };
   // the last layer read out by its scalars, Gram matrices and a low-rank bispectrum
   struct Gram {
     int r = 0, rb = 0, rp = 0, npair = 0;
+    bool half = false;                             // rows of rp: a half vector
     std::vector<std::vector<int>> rows;            // per degree: rows of A, [function][m]
-    std::vector<Buf<T>> G, GT, Bm, BT;             // per degree: [f][c][rp], [f][k][Cp], [f][c][Cp_b], [f][k][Cp]
+    int wp = 0;                                    // r + rb, padded
+    std::vector<Buf<T>> Wf, Wb;                    // per degree, both projections: [f][c][wp], [k][f][Cp], k < r + rb
     std::vector<size_t> poff;                      // per degree: its rows of projections
     size_t psz = 0;
     Block bis;                                     // products of the rank-rb projections
@@ -467,9 +644,9 @@ template <typename T> struct Engine {
   };
 
   // model
-  int S = 0, L = 0, lmax = 0, lmax_feat = 0, n_lm = 0, n_lm_feat = 0, nlmp = 0, nb = 0, nbp = 0, cheb_p = 5;
+  int S = 0, L = 0, lmax = 0, lmax_feat = 0, n_lm = 0, n_lm_feat = 0, nb = 0, nbp = 0, cheb_p = 5;
   double rcut = 0, scale = 1, zbl_factor = 0;
-  bool zbl = false;
+  bool zbl = false, nb_half = false;               // nb_half: rows of nbp are half vectors
   // bounds: B1 gate of every layer's bond sum by one factor per atom, B2 squash of the whitened features,
   // B3 core switch of the learned energy by the atom's ZBL energy
   bool gate = false, squash = false, core = false;
@@ -477,7 +654,7 @@ template <typename T> struct Engine {
   std::vector<double> gate_c, gate_s2, gate_n;     // per layer: a0 / sigma, (sigma kappa)^2, size of the bond sum
   double gate_k2 = 0;                              // (a0 kappa)^2
   std::vector<T> fmean, fstd;                      // the features' mean and spread, in the engine's order
-  std::vector<double> e0, zbl_z, zbl_rcov;
+  std::vector<double> e0, zbl_z, zbl_rcov, zbl_rmax;  // zbl_rmax: per pair of species
   std::vector<double> vc_scale, vc_rc2;
   std::vector<int> deg;
   // harmonics as polynomials: monomial recipe, then per lm (and per lm and axis) its terms
@@ -496,33 +673,56 @@ template <typename T> struct Engine {
   // the message layers take channels of F_l, the back-flow F_l M_l
   int nbf = 0;                                     // degrees of the back-flow
   std::vector<int> chan, chan_off;                 // layer 0's channels per degree, offsets in a film row
-  std::vector<std::vector<double>> pW, pWb, pM;    // W_l [q][c], W^beta_l [q][c], M_l [c][n]
+  std::vector<std::vector<double>> pW, pWb, pMix;  // W_l [q][c], W^beta_l [q][c], M_l [c][n]
   std::vector<double> pchem0, pfilm;               // [S][chan_0], [S * S][2 sum chan]
-  size_t psz = 0, bC = 0, bQ = 0;                  // a pair table's size; the back-flow's part
+  size_t psz = 0;                                  // a pair table's size
+  // its parts: layer 0, per degree all channels, [q][chanp[l]] at p0C[l] and [c][nbp] at p0Q[l]; the message layers,
+  // [q][nl + nbf][Cp] at pM: R_l[:] = sum_q g_q tab[q][l][:] and behind it the back-flow of the reverse pair,
+  // Q_l[:] = sum_q g_q tab[q][nl + l][:]
+  std::vector<int> chanp;
+  std::vector<size_t> p0C, p0Q;
+  size_t pM = 0;
   std::vector<Buf<T>> ptabs;
 
   // per-call storage (kept between calls)
-  std::vector<Buf<T>> Abuf, Ibuf, gAbuf, gfeat;    // per layer, per atom
-  Buf<int32_t> nact, act;
+  struct Chunk {                                   // atoms i0 .. i1: the unit of the schedule and of the readout
+    int i0 = 0, i1 = 0;
+    int64_t geo = 0, ld = 0;                       // its bonds' rows (chunk_geometry): start, row stride
+    int64_t halo = 0;                              // its first halo row
+    std::vector<int32_t> atoms;                    // the halo: the neighbours of its atoms, by their chunk,
+    std::vector<std::array<int, 3>> to;            // (that chunk, first row, rows)
+  };
+  std::vector<Chunk> chunks;
+  std::vector<std::vector<std::array<int, 3>>> from;  // per chunk, the halo rows of its atoms: (chunk, first, rows)
+  std::vector<Buf<T>> Abuf, Ibuf, gfeat;           // per layer, per atom
+  Buf<int32_t> nact, boff, nseg;                   // per atom: bonds, the first one in its chunk, neighbour species
+  Buf<int32_t> act, nbr, bslot;                    // per bond (at the atom's candidates): candidate, neighbour, halo row
+  Buf<int32_t> seg_sp, seg_end;                    // per atom's neighbour species (there too): species, end of its bonds
   Buf<T> dvec;                                     // dE/d(bond vector), 3 per candidate
   Buf<double> eat;
   Buf<T> fgate;                                    // gate factor of every layer and atom, [layer][atom]
   Buf<double> core_c, core_dc;                     // the core switch of an atom's ZBL energy and its derivative
-  Buf<T> geo;                                      // per atom: its bonds' geometry (geo_block)
-  Buf<int64_t> goff;                               // where each atom's block starts
+  Buf<T> geo;                                      // the chunks' bonds
+  // halo rows: dE/d(message) of a chunk's neighbours by its bonds, and in the column after it dE/d(their layer 0
+  // gate factor) at fixed bond sums (the back-flow)
+  Buf<T> hal[2];
+  size_t hstride = 0;
   struct Work {                                    // one thread's scratch
-    Buf<T> x, gx, P, gP, gI, dR, blockA;
-    Buf<T> dx, gA0, Qr;                            // d(squash)/d(feature); layer 0's gA before its gate; reverse Q
-    double gf0 = 0;                                // dE/d(layer 0's gate factor) at fixed bond sums (the back-flow)
+    Buf<T> x, gx, P, gP, gI, gAt, blockA;
+    Buf<T> dx, gA0;                                // d(squash)/d(feature); layer 0's gA before its gate
     std::vector<Buf<T>> z, a, s, g;
-    Buf<T> dEdg, dEdY;                             // per bond: dE/dg (nbp), dE/dY (nlmp)
-    Buf<T> ga, dgeo;                               // an atom's g per bond (nbp), its derivative rows
-    Buf<T> G, dG, dGT;                             // layer 0 per neighbour species
-    Buf<T> Ie, Q, dQ;                              // back-flow: a bond's message, Q_l and dE/dQ_l
-    Buf<T> Pg, dPg, Gs, Pb, gPb;                   // Gram readout
-    std::vector<int> bspec, slist;                 // species slot of each bond, species of a slot
+    Buf<T> ga, G, dG, er;                          // layer 0: g per bond; per neighbour species; dE/dr and dE/dY
+    Buf<T> R, dR, Ie, M, der, tq, sy, fj, gf;      // a message layer's bonds (density, density_back)
+    Buf<T> cat, Al;                                // columns of the reductions; layer 0's channels of a degree
+    Buf<T> Pg, Gs, Pb, gPb, tri, gin, gout;        // Gram readout
+    std::vector<T*> rows, hp;
+    std::vector<const T*> msg;
+    std::vector<double> r2;                        // FILTER: distances, candidates, counts; the halo's numbering
+    std::vector<int32_t> tmp, count, stamp, slot, list;
+    int32_t epoch = 0;
   };
   std::vector<Work> work;
+  std::vector<std::atomic<int>> taken;             // next chunk of each thread's share, per stage, a cache line each
   int MB = 48;                                     // atoms per readout block (multiple of MR)
   int mb_max = 48;
   // seconds per stage, summed over calls (thread 0's view): PRE MID LAST BACK FORCE, readout
@@ -535,8 +735,9 @@ template <typename T> struct Engine {
     K.nrows = rd.ii();
     K.nl = rd.ii();
     const int nterms = rd.ii(), nfrows = rd.ii();
-    K.Cp = int(round_up(K.C, W));
-    K.NV = K.Cp / W;
+    K.half = K.C <= HN && HN < W;
+    K.Cp = int(round_up(K.C, K.half ? HN : W));
+    K.NV = K.half ? 1 : K.Cp / W;
     if (K.C < 1 || K.lo < 0 || K.nbase < 1 || K.nrows < K.nbase || K.nl < 0 || nterms < 0 || nfrows < 0)
       throw std::runtime_error("model: bad block sizes");
     if (K.NV > MAXNV || K.nl > MAXNL) throw std::runtime_error("model: too many channels");
@@ -576,63 +777,76 @@ template <typename T> struct Engine {
     Ly.nI = rd.ii();
     const int nred = rd.ii(), nyt = rd.ii();
     if (Ly.nI < 1 || nred < 0 || nyt < 0) throw std::runtime_error("model: bad message sizes");
-    Ly.reduce_blk.resize(nred);
-    Ly.reduce_from.resize(nred);
-    Ly.reduce_to.resize(nred);
+    struct Row {
+      int b, from, to;
+      size_t w;
+    };
+    std::vector<Row> rows(nred);
     std::vector<double> wts;
-    size_t n1 = 0, n2 = 0;
     for (int f = 0; f < nred; ++f) {
-      const int b = rd.ii();
-      Ly.reduce_blk[f] = b;
-      Ly.reduce_from[f] = rd.ii();
-      Ly.reduce_to[f] = rd.ii();
-      if (b < 0 || b >= int(Pv.B.size()) || (f && b < Ly.reduce_blk[f - 1]) || Ly.reduce_from[f] < 0 ||
-          Ly.reduce_from[f] >= Pv.B[b].nrows || Ly.reduce_to[f] < 0 || Ly.reduce_to[f] >= Ly.nI)
+      Row& r = rows[f];
+      r.b = rd.ii();
+      r.from = rd.ii();
+      r.to = rd.ii();
+      r.w = wts.size();
+      if (r.b < 0 || r.b >= int(Pv.B.size()) || (f && r.b < rows[f - 1].b) || r.from < 0 || r.from >= Pv.B[r.b].nrows ||
+          r.to < 0 || r.to >= Ly.nI)
         throw std::runtime_error("model: bad reduction row");
-      Ly.red_off.push_back(n1);
-      Ly.redT_off.push_back(n2);
-      n1 += size_t(Pv.B[b].C) * K.Cp;
-      n2 += size_t(K.C) * Pv.B[b].Cp;
-      for (int k = 0; k < Pv.B[b].C * K.C; ++k) wts.push_back(rd.d());
+      for (int k = 0; k < Pv.B[r.b].C * K.C; ++k) wts.push_back(rd.d());
     }
-    Ly.redW.zeros(std::max<size_t>(n1, 1));
-    Ly.redWT.zeros(std::max<size_t>(n2, 1));
-    size_t at = 0;
-    for (int f = 0; f < nred; ++f) {
-      const Block& Kp = Pv.B[Ly.reduce_blk[f]];
-      for (int c = 0; c < Kp.C; ++c)
-        for (int k = 0; k < K.C; ++k) {
-          const T w = T(wts[at++]);
-          Ly.redW[Ly.red_off[f] + size_t(c) * K.Cp + k] = w;
-          Ly.redWT[Ly.redT_off[f] + size_t(k) * Kp.Cp + c] = w;
-        }
+    // rows of one source block with the same weights (parity, l, path; M differs) form a source
+    std::vector<std::vector<Row>> groups;
+    for (const Row& r : rows) {
+      const size_t wsz = size_t(Pv.B[r.b].C) * K.C;
+      auto same = [&](const std::vector<Row>& g) {
+        return g[0].b == r.b && g.size() < size_t(MAXG) &&
+               std::equal(wts.begin() + r.w, wts.begin() + r.w + wsz, wts.begin() + g[0].w) &&
+               std::none_of(g.begin(), g.end(), [&](const Row& x) { return x.to == r.to; });
+      };
+      auto g = std::find_if(groups.begin(), groups.end(), same);
+      if (g == groups.end())
+        groups.push_back({r});
+      else
+        g->push_back(r);
     }
-    // rows of one source block with the same weights (parity, l, path; M differs) form a group
-    Ly.rg_off.assign(1, 0);
-    for (size_t b = 0; b < Pv.B.size(); ++b) {
-      Ly.rg_blk.push_back(int(Ly.rg_off.size()) - 1);
-      const size_t wsz = size_t(Pv.B[b].C) * K.Cp;
-      std::vector<int> rep;
-      std::vector<std::vector<int>> mem;
-      for (int f = 0; f < nred; ++f) {
-        if (Ly.reduce_blk[f] != int(b)) continue;
-        size_t g = 0;
-        for (; g < rep.size(); ++g)
-          if (mem[g].size() < size_t(MAXG) && std::memcmp(Ly.redW.data() + Ly.red_off[rep[g]],
-                                                          Ly.redW.data() + Ly.red_off[f], wsz * sizeof(T)) == 0)
-            break;
-        if (g == rep.size()) {
-          rep.push_back(f);
-          mem.emplace_back();
-        }
-        mem[g].push_back(f);
+    std::vector<std::vector<size_t>> cols;         // per product, where each source's weights are
+    for (auto& g : groups) {
+      std::sort(g.begin(), g.end(), [](const Row& x, const Row& y) { return x.to < y.to; });
+      auto fits = [&](const typename Layer::Reduce& R) {
+        if (R.M != int(g.size())) return false;
+        for (int m = 0; m < R.M; ++m)
+          if (R.to[m] != g[m].to) return false;
+        return true;
+      };
+      size_t k = 0;
+      while (k < Ly.red.size() && !fits(Ly.red[k])) ++k;
+      if (k == Ly.red.size()) {
+        Ly.red.emplace_back();
+        cols.emplace_back();
+        Ly.red[k].M = int(g.size());
+        for (size_t m = 0; m < g.size(); ++m) Ly.red[k].to[m] = g[m].to;
       }
-      for (auto& m : mem) {
-        Ly.rg_f.insert(Ly.rg_f.end(), m.begin(), m.end());
-        Ly.rg_off.push_back(int(Ly.rg_f.size()));
-      }
+      typename Layer::Source src;
+      src.blk = g[0].b;
+      src.col = Ly.red[k].K;
+      for (size_t m = 0; m < g.size(); ++m) src.from[m] = g[m].from;
+      Ly.red[k].K += Pv.B[src.blk].C;
+      Ly.red[k].src.push_back(src);
+      cols[k].push_back(g[0].w);
     }
-    Ly.rg_blk.push_back(int(Ly.rg_off.size()) - 1);
+    for (size_t k = 0; k < Ly.red.size(); ++k) {
+      typename Layer::Reduce& R = Ly.red[k];
+      R.Kp = int(round_up(R.K, W));
+      R.cat = Ly.catsz;
+      Ly.catsz += size_t(R.M) * (R.Kp + W);
+      R.Wf.zeros(size_t(R.K) * K.Cp);
+      R.Wb.zeros(size_t(K.C) * R.Kp);
+      for (size_t q = 0; q < R.src.size(); ++q)
+        for (int c = 0; c < Pv.B[R.src[q].blk].C; ++c)
+          for (int n = 0; n < K.C; ++n)
+            R.Wf[size_t(R.src[q].col + c) * K.Cp + n] = R.Wb[size_t(n) * R.Kp + R.src[q].col + c] =
+                T(wts[cols[k][q] + size_t(c) * K.C + n]);
+    }
     Ly.yt.resize(nyt);
     for (auto& y : Ly.yt) {
       y.lm = rd.ii();
@@ -653,7 +867,9 @@ template <typename T> struct Engine {
     g.r = rd.ii();
     g.rb = rd.ii();
     if (g.r < 1 || g.rb < 1 || K.nrows != K.nbase) throw std::runtime_error("model: bad Gram readout");
-    g.rp = int(round_up(g.r, W));
+    g.half = g.r <= HN && HN < W;
+    g.wp = int(round_up(g.r + g.rb, W));
+    g.rp = int(round_up(g.r, g.half ? HN : W));
     if (g.rp > K.Cp) throw std::runtime_error("model: Gram rank above the channels");
     std::vector<std::vector<double>> Gd(lmax_feat + 1), Bd(lmax_feat + 1);
     for (int l = 0; l <= lmax_feat; ++l) {
@@ -671,26 +887,17 @@ template <typename T> struct Engine {
     if (Bk.C != g.rb || Bk.nbase != n_lm_feat || Bk.nl) throw std::runtime_error("model: bad bispectrum");
     for (int l = 0; l <= lmax_feat; ++l) {
       const int nf = int(g.rows[l].size()) / (2 * l + 1);
-      g.G.emplace_back();
-      g.GT.emplace_back();
-      g.Bm.emplace_back();
-      g.BT.emplace_back();
-      g.G[l].zeros(std::max<size_t>(size_t(nf) * K.C * g.rp, 1));
-      g.GT[l].zeros(std::max<size_t>(size_t(nf) * g.r * K.Cp, 1));
-      g.Bm[l].zeros(std::max<size_t>(size_t(nf) * K.C * Bk.Cp, 1));
-      g.BT[l].zeros(std::max<size_t>(size_t(nf) * g.rb * K.Cp, 1));
+      g.Wf.emplace_back();
+      g.Wb.emplace_back();
+      g.Wf[l].zeros(std::max<size_t>(size_t(nf) * K.C * g.wp, 1));
+      g.Wb[l].zeros(std::max<size_t>(size_t(nf) * (g.r + g.rb) * K.Cp, 1));
       for (int f = 0; f < nf; ++f)
         for (int c = 0; c < K.C; ++c) {
-          for (int k = 0; k < g.r; ++k) {
-            const T w = T(Gd[l][(size_t(f) * K.C + c) * g.r + k]);
-            g.G[l][(size_t(f) * K.C + c) * g.rp + k] = w;
-            g.GT[l][(size_t(f) * g.r + k) * K.Cp + c] = w;
-          }
-          for (int k = 0; k < g.rb; ++k) {
-            const T w = T(Bd[l][(size_t(f) * K.C + c) * g.rb + k]);
-            g.Bm[l][(size_t(f) * K.C + c) * Bk.Cp + k] = w;
-            g.BT[l][(size_t(f) * g.rb + k) * K.Cp + c] = w;
-          }
+          auto put = [&](int k, double w) {
+            g.Wf[l][(size_t(f) * K.C + c) * g.wp + k] = g.Wb[l][(size_t(k) * nf + f) * K.Cp + c] = T(w);
+          };
+          for (int k = 0; k < g.r; ++k) put(k, Gd[l][(size_t(f) * K.C + c) * g.r + k]);
+          for (int k = 0; k < g.rb; ++k) put(g.r + k, Bd[l][(size_t(f) * K.C + c) * g.rb + k]);
         }
       g.poff.push_back(g.psz);
       g.psz += size_t(2 * l + 1) * g.rp;
@@ -723,44 +930,31 @@ template <typename T> struct Engine {
     pfilm.resize(size_t(S) * S * 2 * tot);
     for (auto& x : pfilm) x = rd.d();
     for (int l = 0; l < nbf; ++l) {
-      pM.emplace_back(size_t(chan[l]) * Cm);
-      for (auto& x : pM.back()) x = rd.d();
+      pMix.emplace_back(size_t(chan[l]) * Cm);
+      for (auto& x : pMix.back()) x = rd.d();
     }
     // the parts of a pair table
     psz = 0;
-    for (Block& K : lay[0].B) {
+    auto part = [&](size_t n) {                    // every part starts on a whole vector
+      const size_t at = psz;
+      psz = size_t(round_up(int64_t(psz + n), W));
+      return at;
+    };
+    for (Block& K : lay[0].B)
       for (int l = 0; l < K.nl; ++l)
         if (K.lo + K.C > chan[l]) throw std::runtime_error("model: bad pair block");
-      K.pC = psz;
-      psz += size_t(K.nl) * nb * K.Cp;
-      K.pQ = psz;
-      psz += size_t(K.nl) * K.C * nbp;
+    for (int l = 0; l <= lmax; ++l) {
+      chanp.push_back(int(round_up(chan[l], chan[l] <= HN ? HN : W)));
+      p0C.push_back(part(size_t(nb) * chanp[l]));
+      p0Q.push_back(part(size_t(chan[l]) * nbp));
     }
-    size_t mC = 0, mQ = 0;
     for (int t = 1; t < L; ++t) {
-      Block& K = lay[t].B[0];
+      const Block& K = lay[t].B[0];
       for (int l = 0; l < K.nl; ++l)
-        if (K.C != Cm || K.C > chan[l]) throw std::runtime_error("model: bad pair block");
-      if (!mC) {
-        mC = psz;
-        psz += size_t(K.nl) * nb * K.Cp;
-        mQ = psz;
-        psz += size_t(K.nl) * K.C * nbp;
-      }
-      K.pC = mC;
-      K.pQ = mQ;
+        if (K.C != Cm || K.C > chan[l] || K.nl != lay[1].B[0].nl) throw std::runtime_error("model: bad pair block");
     }
-    Layer& L1 = lay[1];
-    L1.bf = true;
-    L1.ytr = L1.yt;
-    std::stable_sort(L1.ytr.begin(), L1.ytr.end(), [](const YTerm& x, const YTerm& y) { return x.r < y.r; });
-    L1.yr_off.assign(L1.nI + 1, 0);
-    for (const YTerm& y : L1.ytr) ++L1.yr_off[y.r + 1];
-    for (int r = 0; r < L1.nI; ++r) L1.yr_off[r + 1] += L1.yr_off[r];
-    bC = psz;
-    psz += size_t(nbf) * nb * lay[1].B[0].Cp;
-    bQ = psz;
-    psz += size_t(nbf) * Cm * nbp;
+    lay[1].bf = true;
+    pM = part(size_t(nb) * (lay[1].B[0].nl + nbf) * lay[1].B[0].Cp);
     ptabs.resize(size_t(S) * S);
   }
 
@@ -779,9 +973,8 @@ template <typename T> struct Engine {
       throw std::runtime_error("model: unsupported sizes");
     n_lm = (lmax + 1) * (lmax + 1);
     n_lm_feat = (lmax_feat + 1) * (lmax_feat + 1);
-    nlmp = int(round_up(n_lm, W));
-    nbp = int(round_up(nb, W));
-    if (nbp / W > MAXQ || nlmp / W > MAXQ) throw std::runtime_error("model: too many radial functions or harmonics");
+    nb_half = nb <= HN && HN < W;
+    nbp = int(round_up(nb, nb_half ? HN : W));
     for (int l = 0; l <= lmax; ++l)
       for (int m = -l; m <= l; ++m) deg.push_back(l);
     rcut = rd.d();
@@ -801,12 +994,12 @@ template <typename T> struct Engine {
         read_block(rd, K);
         K.aoff = Ly.asz;
         Ly.asz += size_t(K.nbase) * K.Cp;
+        if (t == 0) Ly.asz = size_t(round_up(int64_t(Ly.asz), W));
         K.goff = Ly.gsz;
         Ly.gsz += K.frows.size() * K.Cp;
         if (t == 0) {
           if (K.nbase != K.nl * K.nl)
             throw std::runtime_error("model: layer 0 must have one row per harmonic");
-          K.lnew = covered;
           covered = std::max(covered, K.nl - 1);
         }
       }
@@ -864,6 +1057,7 @@ template <typename T> struct Engine {
     for (int s = 0; s < S; ++s) e0.push_back(rd.d());
     for (int s = 0; s < S; ++s) zbl_z.push_back(rd.d());
     for (int s = 0; s < S; ++s) zbl_rcov.push_back(rd.d());
+    for (int s = 0; s < S * S; ++s) zbl_rmax.push_back(std::min(zbl_factor * (zbl_rcov[s / S] + zbl_rcov[s % S]), rcut));
     rd.tag(2500);
     gate = rd.i() != 0;
     squash = rd.i() != 0;
@@ -913,7 +1107,8 @@ template <typename T> struct Engine {
       for (int b = 0; b < S && seen[a]; ++b)
         if (seen[b] && !ptabs[size_t(a) * S + b].p) build_pair(a, b);
   }
-  void build_pair(int a, int b) {
+  // F_l [q][c] of the ordered pair (a, b)
+  std::vector<std::vector<double>> pair_weights(int a, int b) const {
     const size_t key = size_t(a) * S + b;
     const int tot = chan_off.back() + chan.back(), C0 = chan[0];
     std::vector<std::vector<double>> Fl(lmax + 1);
@@ -927,165 +1122,150 @@ template <typename T> struct Engine {
           Fl[l][size_t(q) * ch + c] = w * pchem0[size_t(b) * C0 + c];
         }
     }
+    return Fl;
+  }
+  void build_pair(int a, int b) {
+    const auto Fl = pair_weights(a, b), Fr = a == b ? Fl : pair_weights(b, a);
     Buf<T> tab;
     tab.zeros(psz);
-    auto put = [&](const Block& K, size_t pC, size_t pQ, int lo) {
-      for (int l = 0; l < K.nl; ++l)
-        for (int q = 0; q < nb; ++q)
-          for (int c = 0; c < K.C; ++c) {
-            const T w = T(Fl[l][size_t(q) * chan[l] + lo + c]);
-            tab[pC + (size_t(l) * nb + q) * K.Cp + c] = w;
-            tab[pQ + (size_t(l) * K.C + c) * nbp + q] = w;
-          }
-    };
-    for (const Block& K : lay[0].B) put(K, K.pC, K.pQ, K.lo);
-    for (int t = 1; t < L; ++t) put(lay[t].B[0], lay[t].B[0].pC, lay[t].B[0].pQ, 0);
-    const Block& K1 = lay[1].B[0];
-    for (int l = 0; l < nbf; ++l)
+    for (int l = 0; l <= lmax; ++l)
       for (int q = 0; q < nb; ++q)
-        for (int n = 0; n < K1.C; ++n) {
+        for (int c = 0; c < chan[l]; ++c)
+          tab[p0C[l] + size_t(q) * chanp[l] + c] = tab[p0Q[l] + size_t(c) * nbp + q] = T(Fl[l][size_t(q) * chan[l] + c]);
+    const Block& K = lay[1].B[0];
+    const size_t row = size_t(K.nl + nbf) * K.Cp;
+    for (int q = 0; q < nb; ++q)
+      for (int n = 0; n < K.C; ++n) {
+        for (int l = 0; l < K.nl; ++l) tab[pM + q * row + size_t(l) * K.Cp + n] = T(Fl[l][size_t(q) * chan[l] + n]);
+        for (int l = 0; l < nbf; ++l) {
           double v = 0.0;
-          for (int c = 0; c < chan[l]; ++c) v += Fl[l][size_t(q) * chan[l] + c] * pM[l][size_t(c) * K1.C + n];
-          tab[bC + (size_t(l) * nb + q) * K1.Cp + n] = T(v);
-          tab[bQ + (size_t(l) * K1.C + n) * nbp + q] = T(v);
+          for (int c = 0; c < chan[l]; ++c) v += Fr[l][size_t(q) * chan[l] + c] * mix(l, c, n);
+          tab[pM + q * row + size_t(K.nl + l) * K.Cp + n] = T(v);
         }
-    ptabs[key] = std::move(tab);
+      }
+    ptabs[size_t(a) * S + b] = std::move(tab);
   }
+  double mix(int l, int c, int n) const { return pMix[l][size_t(c) * lay[1].B[0].C + n]; }
   const T* ptab(int a, int b) const { return ptabs[size_t(a) * S + b].data(); }
 
+  template <typename F> static void dispatch_v(bool half, F&& f) {
+    if constexpr (!std::is_same<V, H>::value)
+      if (half) {
+        f(H{});
+        return;
+      }
+    f(V{});
+  }
+
   // rows nbase.. of P from its base rows, one register accumulator per output row
-  template <int NV_> static void products_forward(const Block& Ly, T* P) {
-    constexpr int NM = NV_ ? NV_ : MAXNV;
+  template <typename X, int NV_> static void products_forward(const Block& Ly, T* P) {
+    constexpr int NM = NV_ ? NV_ : MAXNV, N = Lanes<X>::N;
     const int nv = NV_ ? NV_ : Ly.NV, Cp = Ly.Cp;
     for (size_t g = 0; g + 1 < Ly.grp.size(); ++g) {
-      V acc[NM];
-      for (int k = 0; k < nv; ++k) acc[k] = V{};
+      X acc[NM];
+      for (int k = 0; k < nv; ++k) acc[k] = X{};
       for (int t = Ly.grp[g]; t < Ly.grp[g + 1]; ++t) {
         const Term& tm = Ly.terms[t];
         const T* pa = P + size_t(tm.a) * Cp;
         const T* pb = P + size_t(tm.b) * Cp;
-        const V c = splat(tm.cg);
-        for (int k = 0; k < nv; ++k) acc[k] += c * (ld(pa + k * W) * ld(pb + k * W));
+        const X c = splat<X>(tm.cg);
+        for (int k = 0; k < nv; ++k) acc[k] += c * (ld<X>(pa + k * N) * ld<X>(pb + k * N));
       }
       T* po = P + size_t(Ly.terms[Ly.grp[g]].o) * Cp;
-      for (int k = 0; k < nv; ++k) st(po + k * W, acc[k]);
+      for (int k = 0; k < nv; ++k) st<X>(po + k * N, acc[k]);
     }
   }
   // gP of every row (each row's own gradient on entry) -> gP of the base rows; rows from
   // the top, each gathering what its uses send back
-  template <int NV_> static void products_backward(const Block& Ly, const T* P, T* gP) {
-    constexpr int NM = NV_ ? NV_ : MAXNV;
+  template <typename X, int NV_> static void products_backward(const Block& Ly, const T* P, T* gP) {
+    constexpr int NM = NV_ ? NV_ : MAXNV, N = Lanes<X>::N;
     const int nv = NV_ ? NV_ : Ly.NV, Cp = Ly.Cp;
     for (int x = Ly.nrows - 1; x >= 0; --x) {
       const int u0 = Ly.use_off[x], u1 = Ly.use_off[x + 1];
       if (u0 == u1) continue;
       T* gx = gP + size_t(x) * Cp;
-      V acc[NM];
-      for (int k = 0; k < nv; ++k) acc[k] = ld(gx + k * W);
+      X acc[NM];
+      for (int k = 0; k < nv; ++k) acc[k] = ld<X>(gx + k * N);
       for (int u = u0; u < u1; ++u) {
         const Use& us = Ly.uses[u];
         const T* go = gP + size_t(us.o) * Cp;
         const T* po = P + size_t(us.other) * Cp;
-        const V c = splat(us.cg);
-        for (int k = 0; k < nv; ++k) acc[k] += c * (ld(go + k * W) * ld(po + k * W));
+        const X c = splat<X>(us.cg);
+        for (int k = 0; k < nv; ++k) acc[k] += c * (ld<X>(go + k * N) * ld<X>(po + k * N));
       }
-      for (int k = 0; k < nv; ++k) st(gx + k * W, acc[k]);
-    }
-  }
-  // message of layer t (>= 1) from block Pv of layer t-1, added; the rows of a group share
-  // their weights, so the group is reduced in one pass over the weights
-  template <int NV_, int G_>
-  void reduce_group_fwd(const Layer& Ly, const Block& Pv, const int* mem, int gsz, const T* Pprev, T* I) const {
-    const Block& K = Ly.B[0];
-    constexpr int NM = NV_ ? NV_ : MAXNV, GM = G_ ? G_ : MAXG;
-    const int nv = NV_ ? NV_ : K.NV, ng = G_ ? G_ : gsz, Cp = K.Cp;
-    V acc[GM][NM];
-    const T* src[GM];
-    for (int m = 0; m < ng; ++m) {
-      src[m] = Pprev + size_t(Ly.reduce_from[mem[m]]) * Pv.Cp;
-      for (int k = 0; k < nv; ++k) acc[m][k] = V{};
-    }
-    const T* w = Ly.redW.data() + Ly.red_off[mem[0]];
-    for (int c = 0; c < Pv.C; ++c) {
-      V wk[NM];
-      for (int k = 0; k < nv; ++k) wk[k] = ld(w + size_t(c) * Cp + k * W);
-      for (int m = 0; m < ng; ++m) {
-        const V sc = splat(src[m][c]);
-        for (int k = 0; k < nv; ++k) acc[m][k] += sc * wk[k];
-      }
-    }
-    for (int m = 0; m < ng; ++m) {
-      T* d = I + size_t(Ly.reduce_to[mem[m]]) * Cp;
-      for (int k = 0; k < nv; ++k) st(d + k * W, ld(d + k * W) + acc[m][k]);
-    }
-  }
-  // gI (w.r.t. the message before chem) -> gP of block Pv of layer t-1 (added), per weight group
-  template <int NVP_, int G_>
-  void reduce_group_bwd(const Layer& Ly, const Block& Pv, const int* mem, int gsz, const T* gI, T* gP) const {
-    const Block& K = Ly.B[0];
-    constexpr int NM = NVP_ ? NVP_ : MAXNV, GM = G_ ? G_ : MAXG;
-    const int nv = NVP_ ? NVP_ : Pv.NV, ng = G_ ? G_ : gsz, Cpp = Pv.Cp;
-    V acc[GM][NM];
-    const T* g[GM];
-    for (int m = 0; m < ng; ++m) {
-      g[m] = gI + size_t(Ly.reduce_to[mem[m]]) * K.Cp;
-      const T* d = gP + size_t(Ly.reduce_from[mem[m]]) * Cpp;
-      for (int k = 0; k < nv; ++k) acc[m][k] = ld(d + k * W);
-    }
-    const T* w = Ly.redWT.data() + Ly.redT_off[mem[0]];
-    for (int c = 0; c < K.C; ++c) {
-      V wk[NM];
-      for (int k = 0; k < nv; ++k) wk[k] = ld(w + size_t(c) * Cpp + k * W);
-      for (int m = 0; m < ng; ++m) {
-        const V sc = splat(g[m][c]);
-        for (int k = 0; k < nv; ++k) acc[m][k] += sc * wk[k];
-      }
-    }
-    for (int m = 0; m < ng; ++m) {
-      T* d = gP + size_t(Ly.reduce_from[mem[m]]) * Cpp;
-      for (int k = 0; k < nv; ++k) st(d + k * W, acc[m][k]);
-    }
-  }
-  template <typename F> static void dispatch_g(int n, F&& f) {
-    switch (n) {
-      case 1: f(std::integral_constant<int, 1>()); return;
-      case 3: f(std::integral_constant<int, 3>()); return;
-      case 5: f(std::integral_constant<int, 5>()); return;
-      default: f(std::integral_constant<int, 0>()); return;
+      for (int k = 0; k < nv; ++k) st<X>(gx + k * N, acc[k]);
     }
   }
   void products_forward(const Block& Ly, T* P) const {
-    dispatch(Ly.NV, [&](auto nv) { products_forward<decltype(nv)::value>(Ly, P); });
+    if (Ly.terms.empty()) return;
+    dispatch_v(Ly.half, [&](auto x) {
+      dispatch(Ly.NV, [&](auto nv) { products_forward<decltype(x), decltype(nv)::value>(Ly, P); });
+    });
   }
   void products_backward(const Block& Ly, const T* P, T* gP) const {
-    dispatch(Ly.NV, [&](auto nv) { products_backward<decltype(nv)::value>(Ly, P, gP); });
+    if (Ly.terms.empty()) return;
+    dispatch_v(Ly.half, [&](auto x) {
+      dispatch(Ly.NV, [&](auto nv) { products_backward<decltype(x), decltype(nv)::value>(Ly, P, gP); });
+    });
   }
-  // I of layer t += the reduction of block b of layer t-1 (rows P)
-  void reduce_add(int t, int b, const T* Pprev, T* I) const {
-    const Layer& Ly = lay[t];
-    const Block& Pv = lay[t - 1].B[b];
-    for (int g = Ly.rg_blk[b]; g < Ly.rg_blk[b + 1]; ++g) {
-      const int* mem = Ly.rg_f.data() + Ly.rg_off[g];
-      const int gsz = Ly.rg_off[g + 1] - Ly.rg_off[g];
-      dispatch(Ly.B[0].NV, [&](auto nv) {
-        dispatch_g(gsz, [&](auto ng) {
-          this->template reduce_group_fwd<decltype(nv)::value, decltype(ng)::value>(Ly, Pv, mem, gsz, Pprev, I);
-        });
-      });
+  // C[m] (+)= sum_k a_m[k] B[k], rows of C and B padded to ldb (half: half vectors)
+  template <Mode MD = ROWS>
+  static void small(bool half, int M, int ldb, int K, const T* const* ar, int64_t as, const T* B, int64_t bs, T* const* cr,
+                    bool add) {
+    dispatch_v(half, [&](auto x) {
+      Small<decltype(x)>::template run<MD>(M, ldb / Lanes<decltype(x)>::N, K, ar, as, B, bs, cr, add);
+    });
+  }
+  // vectors of C lanes, whole half vectors (d: up to HN - 1 lanes more)
+  static INLINE void copy_lanes(T* d, const T* s, int C) {
+    for (int k = 0; k < C; k += HN) st<H>(d + k, ld<H>(s + k));
+  }
+  static INLINE void add_lanes(T* d, const T* s, int C) {
+    int k = 0;
+    for (; k + HN <= C; k += HN) inc<H>(d + k, ld<H>(s + k));
+    for (; k < C; ++k) d[k] += s[k];
+  }
+  // the message I of layer t (>= 1): the rows P of each block of layer t-1 into the products' columns, then the products
+  void reduce_put(int t, int b, const T* P, T* cat) const {
+    const Block& K = lay[t - 1].B[b];
+    for (const auto& R : lay[t].red)
+      for (const auto& s : R.src)
+        if (s.blk == b)
+          for (int m = 0; m < R.M; ++m)            // ascending columns: the next source covers the spare lanes
+            copy_lanes(cat + R.cat + size_t(m) * (R.Kp + W) + s.col, P + size_t(s.from[m]) * K.Cp, K.C);
+  }
+  void reduce_fwd(int t, const T* cat, T* I) const {
+    const Block& K = lay[t].B[0];
+    for (const auto& R : lay[t].red) {
+      const T* a[MAXG];
+      T* c[MAXG];
+      for (int m = 0; m < R.M; ++m) {
+        a[m] = cat + R.cat + size_t(m) * (R.Kp + W);
+        c[m] = I + size_t(R.to[m]) * K.Cp;
+      }
+      small(K.half, R.M, K.Cp, R.K, a, 1, R.Wf.data(), K.Cp, c, true);
     }
   }
-  void reduce_bwd(int t, int b, const T* gI, T* gPprev) const {
-    const Layer& Ly = lay[t];
-    const Block& Pv = lay[t - 1].B[b];
-    for (int g = Ly.rg_blk[b]; g < Ly.rg_blk[b + 1]; ++g) {
-      const int* mem = Ly.rg_f.data() + Ly.rg_off[g];
-      const int gsz = Ly.rg_off[g + 1] - Ly.rg_off[g];
-      dispatch(Pv.NV, [&](auto nv) {
-        dispatch_g(gsz, [&](auto ng) {
-          this->template reduce_group_bwd<decltype(nv)::value, decltype(ng)::value>(Ly, Pv, mem, gsz, gI, gPprev);
-        });
-      });
+  // backward: the message's gradient gI into the columns, then added to the rows gP of each block
+  void reduce_bwd(int t, const T* gI, T* cat) const {
+    const Block& K = lay[t].B[0];
+    for (const auto& R : lay[t].red) {
+      const T* a[MAXG];
+      T* c[MAXG];
+      for (int m = 0; m < R.M; ++m) {
+        a[m] = gI + size_t(R.to[m]) * K.Cp;
+        c[m] = cat + R.cat + size_t(m) * (R.Kp + W);
+      }
+      small(false, R.M, R.Kp, K.C, a, 1, R.Wb.data(), R.Kp, c, false);
     }
+  }
+  void reduce_get(int t, int b, const T* cat, T* gP) const {
+    const Block& K = lay[t - 1].B[b];
+    for (const auto& R : lay[t].red)
+      for (const auto& s : R.src)
+        if (s.blk == b)
+          for (int m = 0; m < R.M; ++m)
+            add_lanes(gP + size_t(s.from[m]) * K.Cp, cat + R.cat + size_t(m) * (R.Kp + W) + s.col, K.C);
   }
   // load-time, not vectorised, like the polynomial code above
   __attribute__((optimize("no-tree-vectorize"))) void build_harmonics() {
@@ -1132,888 +1312,725 @@ template <typename T> struct Engine {
     Poly::M = nullptr;
   }
 
-  // Per atom, the geometry of its bonds as rows over the bonds (nbs = bonds rounded up to W):
-  // r, u_x, u_y, u_z, g[q], Y[lm].  The derivative rows, dg/dr[q], dY[lm][axis], exist only where
-  // a thread needs them (bond_deriv): the blocks of all atoms do not fit in the caches.
-  int geo_rows() const { return 4 + nb + n_lm; }
-  size_t geo_block(int nbs) const { return size_t(geo_rows()) * nbs; }
+  // The bonds of a chunk of atoms, atom after atom, as rows over the bonds (row stride: Chunk::ld):
+  // r, u_x, u_y, u_z, g[q], dg/dr[q], Y[lm], then dE/dr and dE/dY[lm] of the message layers.
   int R_G() const { return 4; }
-  int R_Y() const { return 4 + nb; }
+  int R_DG() const { return 4 + nb; }
+  int R_Y() const { return 4 + 2 * nb; }
+  int R_ER() const { return R_Y() + n_lm; }
+  int R_EY() const { return R_ER() + 1; }
+  int geo_rows() const { return R_EY() + n_lm_feat; }
 
-  // W bonds at once, lanes = bonds (bond vectors vx, vy, vz): rows at out (row stride nbs), the
-  // block's rows or with DERIV the derivative rows
-  template <bool DERIV> void geometry_lanes(V vx, V vy, V vz, T* out, int nbs) const {
+  // W bonds at once: from the bond vectors in rows 1..3 (scaled with vcut, the factors in row R_ER) the rows at out
+  void geometry_lanes(T* out, int64_t ldb) const {
     const T rc = T(rcut), eps = T(1e-8), one = T(1);
-    const V rr = vsqrt(vx * vx + vy * vy + vz * vz);
-    const V r = rr > eps ? rr : splat(eps);
+    const V vx = ld<V>(out + ldb), vy = ld<V>(out + 2 * ldb), vz = ld<V>(out + 3 * ldb);
+    const V rr = vsqrt<V>(vx * vx + vy * vy + vz * vz);
+    const V r = rr > eps ? rr : splat<V>(eps);
     const V ux = vx / r, uy = vy / r, uz = vz / r;
     // u = min(r / rc, 1): from rc on the envelope and its slope are zero, and so is every g
     const V uu = r / rc;
-    const V u = uu < one ? uu : splat(one);
+    const V u = uu < one ? uu : splat<V>(one);
     const V xi = T(2) * u - one;
-    const V dxi = splat(T(2) / rc);
+    const V dxi = splat<V>(T(2) / rc);
     // envelope (1 - u)^3 sum_k (k+1)(k+2)/2 u^k (k < p), in Horner's form (DimeNet's polynomial
     // envelope, Gasteiger et al. 2020, factored)
     const int p = cheb_p;
-    V qv = splat(T(0.5 * p * (p + 1))), dq{};
+    V qv = splat<V>(T(0.5 * p * (p + 1))), dq{};
     for (int c = p - 2; c >= 0; --c) {
       dq = dq * u + qv;
       qv = qv * u + T(0.5 * (c + 1) * (c + 2));
     }
     const V wv = one - u;
     const V f = wv * wv * wv * qv;
-    const V df = (wv * wv * (wv * dq - T(3) * qv)) / rc;
-    V t0 = splat(one), t1 = xi, d0{}, d1 = splat(one);
-    if constexpr (!DERIV) {
-      st(out, r);
-      st(out + nbs, ux);
-      st(out + 2 * nbs, uy);
-      st(out + 3 * nbs, uz);
+    V df = (wv * wv * (wv * dq - T(3) * qv)) / rc, dxf = dxi * f;
+    if (vc_scale.empty()) {
+      st<V>(out, r);
+    } else {                                       // r of the bond itself; d/dr with the factor
+      const V sc = ld<V>(out + R_ER() * ldb);
+      st<V>(out, r / sc);
+      df *= sc;
+      dxf *= sc;
     }
+    st<V>(out + ldb, ux);
+    st<V>(out + 2 * ldb, uy);
+    st<V>(out + 3 * ldb, uz);
     // g_q = f T_q(xi), q = 1..nb, by the three-term recurrence, with dg_q/dr
+    V t0 = splat<V>(one), t1 = xi, d0{}, d1 = splat<V>(one);
     for (int q = 0; q < nb; ++q) {
-      if constexpr (DERIV)
-        st(out + size_t(q) * nbs, d1 * dxi * f + t1 * df);
-      else
-        st(out + size_t(R_G() + q) * nbs, t1 * f);
+      st<V>(out + (R_G() + q) * ldb, t1 * f);
+      st<V>(out + (R_DG() + q) * ldb, d1 * dxf + t1 * df);
       const V t2 = T(2) * xi * t1 - t0, d2 = T(2) * t1 + T(2) * xi * d1 - d0;
       t0 = t1;
       t1 = t2;
       d0 = d1;
       d1 = d2;
     }
-    // harmonics: the monomials of (u_x, u_y, u_z), then the polynomials and their derivatives
     V m[NMONO];
-    m[0] = splat(one);
+    monomials(ux, uy, uz, m);
+    for (int lm = 0; lm < n_lm; ++lm) {
+      V acc{};
+      for (int t = sh_off[lm]; t < sh_off[lm + 1]; ++t) acc += T(sh_c[t]) * m[sh_idx[t]];
+      st<V>(out + (R_Y() + lm) * ldb, acc);
+    }
+  }
+  // harmonics: the monomials of (u_x, u_y, u_z), then the polynomials and their derivatives
+  INLINE void monomials(V ux, V uy, V uz, V* m) const {
+    m[0] = splat<V>(T(1));
     for (int i = 1; i < n_mono; ++i) m[i] = m[mono_parent[i]] * (mono_axis[i] == 0 ? ux : mono_axis[i] == 1 ? uy : uz);
-    if constexpr (DERIV) {
-      for (int j = 0; j < 3 * n_lm; ++j) {
-        V acc{};
-        for (int t = dsh_off[j]; t < dsh_off[j + 1]; ++t) acc += T(dsh_c[t]) * m[dsh_idx[t]];
-        st(out + size_t(nb + j) * nbs, acc);
-      }
-    } else {
-      for (int lm = 0; lm < n_lm; ++lm) {
-        V acc{};
-        for (int t = sh_off[lm]; t < sh_off[lm + 1]; ++t) acc += T(sh_c[t]) * m[sh_idx[t]];
-        st(out + size_t(R_Y() + lm) * nbs, acc);
-      }
-    }
   }
-  // W bonds of atom i from bond b0, spare lanes: any bond inside rcut; vcut: scaled, sc the factors
-  void bond_vectors(const Input& in, int i, int nbond, const int32_t* bonds, int b0, V& vx, V& vy, V& vz, V& sc) const {
-    for (int k = 0; k < W; ++k) {
-      const int b = b0 + k;
-      if (b < nbond) {
-        const int c = bonds[b], j = in.cj[c];
-        const double* sh = in.csh + 3 * size_t(c);
-        vx[k] = T(in.pos[3 * j] - in.pos[3 * i] + sh[0]);
-        vy[k] = T(in.pos[3 * j + 1] - in.pos[3 * i + 1] + sh[1]);
-        vz[k] = T(in.pos[3 * j + 2] - in.pos[3 * i + 2] + sh[2]);
-      } else {
-        vx[k] = T(0.5 * rcut);
-        vy[k] = T(0);
-        vz[k] = T(0);
-      }
-    }
-    sc = splat(T(1));
-    for (int k = 0; k < W && b0 + k < nbond && !vc_scale.empty(); ++k)
-      sc[k] = T(vc_scale[size_t(in.mu[i]) * S + in.mu[in.cj[bonds[b0 + k]]]]);
-    vx *= sc;
-    vy *= sc;
-    vz *= sc;
-  }
-  // the geometry of atom i's bonds into its block
-  void bond_block(const Input& in, int i, int nbond, const int32_t* bonds, T* blk) const {
-    const int nbs = int(round_up(nbond, W));
-    for (int b0 = 0; b0 < nbs; b0 += W) {
-      V vx, vy, vz, sc;
-      bond_vectors(in, i, nbond, bonds, b0, vx, vy, vz, sc);
-      geometry_lanes<false>(vx, vy, vz, blk + b0, nbs);
-      if (!vc_scale.empty()) st(blk + b0, ld(blk + b0) / sc);
-    }
-  }
-  // the derivative rows of atom i's bonds, dg/dr[q] then dY[lm][axis], into w.dgeo
-  void bond_deriv(Work& w, const Input& in, int i, int nbond, const int32_t* bonds) const {
-    const int nbs = int(round_up(nbond, W));
-    for (int b0 = 0; b0 < nbs; b0 += W) {
-      V vx, vy, vz, sc;
-      bond_vectors(in, i, nbond, bonds, b0, vx, vy, vz, sc);
-      T* out = w.dgeo.data() + b0;
-      geometry_lanes<true>(vx, vy, vz, out, nbs);
-      if (!vc_scale.empty()) {
-        for (int q = 0; q < nb; ++q) {
-          T* d = out + size_t(q) * nbs;
-          st(d, ld(d) * sc);
+  // the rows of the bonds of atoms i0 .. i1
+  void chunk_geometry(const Input& in, const Chunk& ck, T* blk) const {
+    const int64_t ldb = ck.ld;
+    T *x = blk + ldb, *y = blk + 2 * ldb, *z = blk + 3 * ldb, *sc = blk + R_ER() * ldb;
+    const bool vc = !vc_scale.empty();
+    int at = 0;
+    for (int i = ck.i0; i < ck.i1; ++i) {
+      const int32_t *bonds = act.data() + in.off[i], *nj = nbr.data() + in.off[i];
+      const double px = in.pos[3 * i], py = in.pos[3 * i + 1], pz = in.pos[3 * i + 2];
+      const double* scale_i = vc ? vc_scale.data() + size_t(in.mu[i]) * S : nullptr;
+      for (int b = 0; b < nact[i]; ++b, ++at) {
+        const double *pj = in.pos + 3 * size_t(nj[b]), *sh = in.csh + 3 * size_t(bonds[b]);
+        T vx = T(pj[0] - px + sh[0]), vy = T(pj[1] - py + sh[1]), vz = T(pj[2] - pz + sh[2]);
+        if (vc) {
+          const T s = T(scale_i[in.mu[nj[b]]]);
+          vx *= s;
+          vy *= s;
+          vz *= s;
+          sc[at] = s;
         }
+        x[at] = vx;
+        y[at] = vy;
+        z[at] = vz;
       }
     }
-  }
-  // each bond's slot in the list of its atom's neighbour species
-  static void species_map(Work& w, const Input& in, int nbond, const int32_t* bonds) {
-    w.slist.clear();
-    for (int b = 0; b < nbond; ++b) {
-      const int mu = in.mu[in.cj[bonds[b]]];
-      int s = 0;
-      while (s < int(w.slist.size()) && w.slist[s] != mu) ++s;
-      if (s == int(w.slist.size())) w.slist.push_back(mu);
-      w.bspec[b] = s;
+    for (; at % W; ++at) {                         // spare lanes: any bond inside rcut
+      x[at] = T(0.5 * rcut);
+      y[at] = z[at] = T(0);
+      sc[at] = T(1);
     }
+    for (int b = 0; b < at; b += W) geometry_lanes(blk + b, ldb);
+    std::memset(blk + R_ER() * ldb, 0, sizeof(T) * size_t(1 + n_lm_feat) * ldb);
   }
 
-  // dE/d(bond vector) of every bond from its dE/dg and dE/dY (added to dvec)
-  void finish_bonds(Work& w, const Input& in, int i, const T* blk, int nbs, int nbond, const int32_t* bonds) {
-    bond_deriv(w, in, i, nbond, bonds);
-    const T* dg = w.dgeo.data();
-    const T* dy = dg + size_t(nb) * nbs;
-    for (int b = 0; b < nbond; ++b) {
-      const T* eg = w.dEdg.data() + size_t(b) * nbp;
-      const T* ey = w.dEdY.data() + size_t(b) * nlmp;
-      double dEdr = 0.0, du0 = 0.0, du1 = 0.0, du2 = 0.0;
-      for (int q = 0; q < nb; ++q) dEdr += double(eg[q]) * double(dg[size_t(q) * nbs + b]);
-      for (int lm = 0; lm < n_lm; ++lm) {
-        const double e = double(ey[lm]);
-        du0 += e * double(dy[size_t(3 * lm) * nbs + b]);
-        du1 += e * double(dy[size_t(3 * lm + 1) * nbs + b]);
-        du2 += e * double(dy[size_t(3 * lm + 2) * nbs + b]);
-      }
-      const double r = blk[b], ux = blk[nbs + b], uy = blk[2 * nbs + b], uz = blk[3 * nbs + b];
-      const double pr = du0 * ux + du1 * uy + du2 * uz;
-      T* out = dvec.data() + 3 * size_t(bonds[b]);
-      out[0] += T(dEdr * ux + (du0 - pr * ux) / r);
-      out[1] += T(dEdr * uy + (du1 - pr * uy) / r);
-      out[2] += T(dEdr * uz + (du2 - pr * uz) / r);
-    }
+  // out[b][:nq] = rows[q][b], b < n (writes whole vectors, up to 7 bonds too many)
+  static void transpose(const T* rows, int64_t ldb, int nq, int n, T* out, int ldo) {
+    int q = 0;
+#ifdef __AVX__
+    if constexpr (std::is_same<T, float>::value)
+      for (; q + 8 <= ldo; q += 8)
+        for (int b = 0; b < n; b += 8) {
+          __m256 r[8], t[8];
+#pragma GCC unroll 8
+          for (int k = 0; k < 8; ++k) r[k] = q + k < nq ? _mm256_loadu_ps(rows + (q + k) * ldb + b) : _mm256_setzero_ps();
+#pragma GCC unroll 4
+          for (int k = 0; k < 4; ++k) {
+            t[2 * k] = _mm256_unpacklo_ps(r[2 * k], r[2 * k + 1]);
+            t[2 * k + 1] = _mm256_unpackhi_ps(r[2 * k], r[2 * k + 1]);
+          }
+#pragma GCC unroll 2
+          for (int k = 0; k < 2; ++k) {
+            r[4 * k] = _mm256_shuffle_ps(t[4 * k], t[4 * k + 2], 0x44);
+            r[4 * k + 1] = _mm256_shuffle_ps(t[4 * k], t[4 * k + 2], 0xEE);
+            r[4 * k + 2] = _mm256_shuffle_ps(t[4 * k + 1], t[4 * k + 3], 0x44);
+            r[4 * k + 3] = _mm256_shuffle_ps(t[4 * k + 1], t[4 * k + 3], 0xEE);
+          }
+          T* o = out + size_t(b) * ldo + q;
+#pragma GCC unroll 4
+          for (int k = 0; k < 4; ++k) {
+            _mm256_storeu_ps(o + k * ldo, _mm256_permute2f128_ps(r[k], r[k + 4], 0x20));
+            _mm256_storeu_ps(o + (k + 4) * ldo, _mm256_permute2f128_ps(r[k], r[k + 4], 0x31));
+          }
+        }
+#endif
+    for (; q < ldo; ++q)
+      for (int b = 0; b < n; ++b) out[size_t(b) * ldo + q] = q < nq ? rows[q * ldb + b] : T(0);
   }
 
-  template <int NQ_> void layer0_G(Work& w, const T* blk, int nbs, int nbond) const {
-    constexpr int QM = NQ_ ? NQ_ : MAXQ;
-    const int nq = NQ_ ? NQ_ : nbp / W, gsz = n_lm * nbp, ry = R_Y();
-    T* ga = w.ga.data();
-    for (int q = 0; q < nb; ++q)
-      for (int b = 0; b < nbond; ++b) ga[size_t(b) * nbp + q] = blk[size_t(R_G() + q) * nbs + b];
-    for (int b = 0; b < nbond; ++b)
-      for (int q = nb; q < nbp; ++q) ga[size_t(b) * nbp + q] = T(0);
-    T* G = w.G.data();
-    std::memset(G, 0, sizeof(T) * w.slist.size() * gsz);
-    for (int b = 0; b < nbond; ++b) {
-      T* Gs = G + size_t(w.bspec[b]) * gsz;
-      const T* gq = ga + size_t(b) * nbp;
-      V gv[QM];
-      for (int k = 0; k < nq; ++k) gv[k] = ld(gq + k * W);
+  // layer 0's bond sums, per neighbour species s first: G_s[lm][q] = sum over s's bonds of Y[lm] g[q]
+  void layer0_density(Work& w, const Input& in, int i, const T* blk, int64_t ldb, T* A) const {
+    const int n = nact[i], ns = nseg[i], mu = in.mu[i];
+    const int32_t *sp = seg_sp.data() + in.off[i], *end = seg_end.data() + in.off[i];
+    const size_t gsz = size_t(n_lm) * nbp;
+    T *G = w.G.data(), *ga = w.ga.data();
+    if (n == 0) {
+      std::memset(A, 0, sizeof(T) * lay[0].asz);
+      return;
+    }
+    transpose(blk + R_G() * ldb, ldb, nb, n, ga, nbp);
+    const T* a[(LMAX_SH + 1) * (LMAX_SH + 1)];
+    T* c[(LMAX_SH + 1) * (LMAX_SH + 1)];
+    for (int s = 0, b0 = 0; s < ns; b0 = end[s++]) {
       for (int lm = 0; lm < n_lm; ++lm) {
-        const V y = splat(blk[size_t(ry + lm) * nbs + b]);
-        T* gl = Gs + size_t(lm) * nbp;
-        for (int k = 0; k < nq; ++k) st(gl + k * W, ld(gl + k * W) + y * gv[k]);
+        a[lm] = blk + (R_Y() + lm) * ldb + b0;
+        c[lm] = G + s * gsz + size_t(lm) * nbp;
+      }
+      small(nb_half, n_lm, nbp, end[s] - b0, a, 1, ga + size_t(b0) * nbp, nbp, c, false);
+    }
+    // A[lm][:] = sum_s sum_q G_s[lm][q] tab(mu, s)[l][q][:], a degree's channels over all blocks, then by block
+    T* Al = w.Al.data();
+    for (int l = 0; l <= lmax; ++l) {
+      for (int m = 0; m <= 2 * l; ++m) c[m] = Al + size_t(m) * chanp[l];
+      for (int s = 0; s < ns; ++s) {
+        for (int m = 0; m <= 2 * l; ++m) a[m] = G + s * gsz + size_t(l * l + m) * nbp;
+        small(chanp[l] < W, 2 * l + 1, chanp[l], nb, a, 1, ptab(mu, sp[s]) + p0C[l], chanp[l], c, s > 0);
+      }
+      for (const Block& K : lay[0].B)
+        for (int m = 0; m <= 2 * l && l < K.nl; ++m) {
+          T* d = A + K.aoff + size_t(l * l + m) * K.Cp;
+          copy_lanes(d, c[m] + K.lo, K.C);
+          for (int k = K.C; k < K.Cp; ++k) d[k] = T(0);
+        }
+    }
+    for (const Block& K : lay[0].B)                // spare columns before the next block
+      for (size_t k = K.aoff + size_t(K.nbase) * K.Cp; k % W; ++k) A[k] = T(0);
+  }
+  // gA of layer 0 -> per species dG_s[lm][:] = sum_c gA[lm][c] tab(mu, s)[l][c][:]
+  void layer0_dG(Work& w, const Input& in, int i, const T* gA) const {
+    const size_t gsz = size_t(n_lm) * nbp;
+    const int32_t* sp = seg_sp.data() + in.off[i];
+    const T* a[2 * LMAX_SH + 1];
+    T *c[2 * LMAX_SH + 1], *Al = w.Al.data();
+    for (int l = 0; l <= lmax; ++l) {
+      std::memset(Al, 0, sizeof(T) * size_t(2 * l + 1) * chanp[l]);
+      for (const Block& K : lay[0].B)
+        for (int m = 0; m <= 2 * l && l < K.nl; ++m)
+          std::memcpy(Al + size_t(m) * chanp[l] + K.lo, gA + K.aoff + size_t(l * l + m) * K.Cp, sizeof(T) * K.C);
+      for (int m = 0; m <= 2 * l; ++m) a[m] = Al + size_t(m) * chanp[l];
+      for (int s = 0; s < nseg[i]; ++s) {
+        for (int m = 0; m <= 2 * l; ++m) c[m] = w.dG.data() + s * gsz + size_t(l * l + m) * nbp;
+        small(nb_half, 2 * l + 1, nbp, chan[l], a, 1, ptab(in.mu[i], sp[s]) + p0Q[l], nbp, c, false);
       }
     }
   }
-  // block K of layer 0, centre species mu: A[lm][:] = sum_s sum_q G_s[lm][q] tab(mu, s)[l][q][:] with
-  // G_s = sum over s's bonds of Y g
-  template <int NV_> void layer0_block(const Block& K, const Work& w, int mu, T* A) const {
-    constexpr int NM = NV_ ? NV_ : MAXNV;
-    const int nv = NV_ ? NV_ : K.NV, Cp = K.Cp, nlm = K.nl * K.nl;
-    const int ns = int(w.slist.size()), gsz = n_lm * nbp;
-    const T* G = w.G.data();
-    std::memset(A, 0, sizeof(T) * size_t(nlm) * Cp);
-    for (int s = 0; s < ns; ++s) {
-      const T* Gs = G + size_t(s) * gsz;
-      const T* W0 = ptab(mu, w.slist[s]) + K.pC;
-      for (int lm = 0; lm < nlm; ++lm) {
-        const T* wl = W0 + size_t(deg[lm]) * nb * Cp;
-        const T* gl = Gs + size_t(lm) * nbp;
-        V a0[NM], a1[NM];
-        for (int k = 0; k < nv; ++k) a0[k] = a1[k] = V{};
-        int q = 0;
-        for (; q + 1 < nb; q += 2) {
-          const V s0 = splat(gl[q]), s1 = splat(gl[q + 1]);
-          const T* w0 = wl + size_t(q) * Cp;
-          for (int k = 0; k < nv; ++k) {
-            a0[k] += s0 * ld(w0 + k * W);
-            a1[k] += s1 * ld(w0 + Cp + k * W);
-          }
-        }
-        if (q < nb) {
-          const V s0 = splat(gl[q]);
-          for (int k = 0; k < nv; ++k) a0[k] += s0 * ld(wl + size_t(q) * Cp + k * W);
-        }
-        T* Al = A + size_t(lm) * Cp;
-        for (int k = 0; k < nv; ++k) st(Al + k * W, ld(Al + k * W) + (a0[k] + a1[k]));
+  // lanes of bonds of one species: dE/dr and dE/dY[lm] of the bonds from b on: the message layers' (rows R_ER on)
+  // plus layer 0's, dE/dr += sum_lm Y[lm] sum_q dg[q] dG[lm][q], dE/dY[lm] += sum_q g[q] dG[lm][q]
+  template <typename X> void layer0_lanes(const T* dG, const T* blk, int64_t ldb, T* er, T* ey, int64_t lde) const {
+    X e = ld<X>(blk + R_ER() * ldb);
+    const T *g = blk + R_G() * ldb, *dg = blk + R_DG() * ldb, *Y = blk + R_Y() * ldb, *EY = blk + R_EY() * ldb;
+    for (int lm = 0; lm < n_lm; ++lm) {
+      const T* d = dG + size_t(lm) * nbp;
+      X h0{}, h1{}, d0{}, d1{};
+      int q = 0;
+      for (; q + 2 <= nb; q += 2) {
+        const X s0 = splat<X>(d[q]), s1 = splat<X>(d[q + 1]);
+        h0 += s0 * ld<X>(g + q * ldb);
+        h1 += s1 * ld<X>(g + (q + 1) * ldb);
+        d0 += s0 * ld<X>(dg + q * ldb);
+        d1 += s1 * ld<X>(dg + (q + 1) * ldb);
       }
+      if (q < nb) {
+        h0 += splat<X>(d[q]) * ld<X>(g + q * ldb);
+        d0 += splat<X>(d[q]) * ld<X>(dg + q * ldb);
+      }
+      h0 += h1;
+      e += ld<X>(Y + lm * ldb) * (d0 + d1);
+      st<X>(ey + lm * lde, lm < n_lm_feat ? h0 + ld<X>(EY + lm * ldb) : h0);
     }
+    st<X>(er, e);
   }
-  // A of every block of layer 0 (the layer's per-atom rows)
-  void layer0_density(Work& w, const T* blk, int nbs, int nbond, int mu, T* A) const {
-    dispatch_q(nbp / W, [&](auto nq) { this->template layer0_G<decltype(nq)::value>(w, blk, nbs, nbond); });
-    for (const Block& K : lay[0].B)
-      dispatch(K.NV, [&](auto nv) { this->template layer0_block<decltype(nv)::value>(K, w, mu, A + K.aoff); });
-  }
-  // gA of block K -> per species dG_s[lm][:] = sum_c gA[lm][c] tab(mu, s)[pQ + (l C + c) nbp + :],
-  // stored for its degrees above K.lnew, added for the others; and dGT, the same as [q][lm]
-  template <int NQ_> void layer0_dG(const Block& K, Work& w, int mu, const T* gA) const {
-    constexpr int QM = NQ_ ? NQ_ : MAXQ;
-    const int Cp = K.Cp, C = K.C, nq = NQ_ ? NQ_ : nbp / W, nlm = K.nl * K.nl;
-    const int ns = int(w.slist.size()), gsz = n_lm * nbp, tsz = nb * nlmp;
-    T* dG = w.dG.data();
-    T* dGT = w.dGT.data();
-    for (int s = 0; s < ns; ++s) {
-      const T* Q0 = ptab(mu, w.slist[s]) + K.pQ;
-      T* dGs = dG + size_t(s) * gsz;
-      T* dGTs = dGT + size_t(s) * tsz;
-      for (int lm = 0; lm < nlm; ++lm) {
-        const T* ga = gA + size_t(lm) * Cp;
-        const T* wq = Q0 + size_t(deg[lm]) * C * nbp;
-        V a0[QM], a1[QM];
-        for (int k = 0; k < nq; ++k) a0[k] = a1[k] = V{};
-        int c = 0;
-        for (; c + 1 < C; c += 2) {
-          const V s0 = splat(ga[c]), s1 = splat(ga[c + 1]);
-          const T* w0 = wq + size_t(c) * nbp;
-          for (int k = 0; k < nq; ++k) {
-            a0[k] += s0 * ld(w0 + k * W);
-            a1[k] += s1 * ld(w0 + nbp + k * W);
-          }
-        }
-        if (c < C) {
-          const V s0 = splat(ga[c]);
-          for (int k = 0; k < nq; ++k) a0[k] += s0 * ld(wq + size_t(c) * nbp + k * W);
-        }
-        const bool add = deg[lm] <= K.lnew;
-        for (int k = 0; k < nq; ++k) {
-          V v = a0[k] + a1[k];
-          T* d = dGs + size_t(lm) * nbp + k * W;
-          if (add) v += ld(d);
-          st(d, v);
-          for (int e = 0; e < W && k * W + e < nb; ++e) dGTs[size_t(k * W + e) * nlmp + lm] = v[e];
+  // dE/d(bond vector) of atom i's bonds, added to dvec
+  void finish_bonds(Work& w, const Input& in, int i, const T* blk, int64_t ldb) {
+    const int n = nact[i];
+    const int32_t *bonds = act.data() + in.off[i], *end = seg_end.data() + in.off[i];
+    const int64_t lde = round_up(n, W) + W;
+    T *er = w.er.data(), *ey = w.er.data() + lde;
+    // the species one after the other: lanes past the end of one are written again by the next
+    for (int s = 0, b = 0; s < nseg[i]; ++s) {
+      const T* dG = w.dG.data() + size_t(s) * n_lm * nbp;
+      while (b < end[s]) {
+        if (end[s] - b <= Lanes<H>::N) {
+          layer0_lanes<H>(dG, blk + b, ldb, er + b, ey + b, lde);
+          b = std::min<int>(end[s], b + Lanes<H>::N);
+        } else {
+          layer0_lanes<V>(dG, blk + b, ldb, er + b, ey + b, lde);
+          b = std::min<int>(end[s], b + W);
         }
       }
     }
-  }
-  // every bond's dE/dg and dE/dY (added) from dG: dE/dg += sum_lm Y[lm] dG_s[lm][:],
-  // dE/dY[lm] += sum_q g[q] dG_s[lm][q]
-  template <int NQ_, int NLV_> void layer0_bonds(Work& w, const T* blk, int nbs, int nbond) const {
-    constexpr int QM = NQ_ ? NQ_ : MAXQ, YM = NLV_ ? NLV_ : MAXQ;
-    const int nq = NQ_ ? NQ_ : nbp / W, nlv = NLV_ ? NLV_ : nlmp / W;
-    const int ns = int(w.slist.size()), gsz = n_lm * nbp, tsz = nb * nlmp, ry = R_Y(), rg = R_G();
-    const T* dG = w.dG.data();
-    T* dGT = w.dGT.data();
-    for (int s = 0; s < ns; ++s)
-      for (int q = 0; q < nb; ++q)
-        for (int lm = n_lm; lm < nlmp; ++lm) dGT[size_t(s) * tsz + size_t(q) * nlmp + lm] = T(0);
-    for (int b = 0; b < nbond; ++b) {
-      const int s = w.bspec[b];
-      const T* dGs = dG + size_t(s) * gsz;
-      const T* dGTs = dGT + size_t(s) * tsz;
-      T* eg = w.dEdg.data() + size_t(b) * nbp;
-      T* ey = w.dEdY.data() + size_t(b) * nlmp;
-      V ag[QM], ay[YM];
-      for (int k = 0; k < nq; ++k) ag[k] = ld(eg + k * W);
-      for (int lm = 0; lm < n_lm; ++lm) {
-        const V y = splat(blk[size_t(ry + lm) * nbs + b]);
-        for (int k = 0; k < nq; ++k) ag[k] += y * ld(dGs + size_t(lm) * nbp + k * W);
+    for (int b = 0; b < n; b += W) {
+      const V r = ld<V>(blk + b), ux = ld<V>(blk + ldb + b), uy = ld<V>(blk + 2 * ldb + b), uz = ld<V>(blk + 3 * ldb + b);
+      V m[NMONO];
+      monomials(ux, uy, uz, m);
+      V du[3] = {V{}, V{}, V{}};
+      for (int lm = 1; lm < n_lm; ++lm) {
+        const V e = ld<V>(ey + lm * lde + b);
+        for (int ax = 0; ax < 3; ++ax) {
+          V acc{};
+          for (int t = dsh_off[3 * lm + ax]; t < dsh_off[3 * lm + ax + 1]; ++t) acc += T(dsh_c[t]) * m[dsh_idx[t]];
+          du[ax] += e * acc;
+        }
       }
-      for (int k = 0; k < nq; ++k) st(eg + k * W, ag[k]);
-      for (int k = 0; k < nlv; ++k) ay[k] = ld(ey + k * W);
-      for (int q = 0; q < nb; ++q) {
-        const V gq = splat(blk[size_t(rg + q) * nbs + b]);
-        for (int k = 0; k < nlv; ++k) ay[k] += gq * ld(dGTs + size_t(q) * nlmp + k * W);
+      const V pr = du[0] * ux + du[1] * uy + du[2] * uz, e = ld<V>(er + b), ri = T(1) / r;
+      T out[3][W];
+      st<V>(out[0], e * ux + (du[0] - pr * ux) * ri);
+      st<V>(out[1], e * uy + (du[1] - pr * uy) * ri);
+      st<V>(out[2], e * uz + (du[2] - pr * uz) * ri);
+      for (int k = 0; k < W && b + k < n; ++k) {
+        T* d = dvec.data() + 3 * size_t(bonds[b + k]);
+        d[0] += out[0][k];
+        d[1] += out[1][k];
+        d[2] += out[2][k];
       }
-      for (int k = 0; k < nlv; ++k) st(ey + k * W, ay[k]);
     }
-  }
-  void layer0_dG(const Block& K, Work& w, int mu, const T* gA) const {
-    dispatch_q(nbp / W, [&](auto nq) { this->template layer0_dG<decltype(nq)::value>(K, w, mu, gA); });
-  }
-  void layer0_bonds(Work& w, const T* blk, int nbs, int nbond) const {
-    dispatch_q(nbp / W, [&](auto nq) {
-      dispatch_q(nlmp / W, [&](auto nlv) {
-        this->template layer0_bonds<decltype(nq)::value, decltype(nlv)::value>(w, blk, nbs, nbond);
-      });
-    });
   }
 
   // B1: the bond sums A of layer t (all blocks, rows of Cp) times f = a0 / sigma (1 + m / (sigma kappa)^2)^(-1/2),
   // m = mean of A^2; returns f
   T gate_apply(int t, T* A) const {
-    double m = 0.0;
-    for (size_t k = 0; k < lay[t].asz; ++k) m += double(A[k]) * double(A[k]);
-    const T f = T(gate_c[t] / std::sqrt(1.0 + m / gate_n[t] / gate_s2[t]));
-    for (size_t k = 0; k < lay[t].asz; ++k) A[k] *= f;
+    const size_t n = lay[t].asz;
+    const T f = T(gate_c[t] / std::sqrt(1.0 + dot(A, A, n) / gate_n[t] / gate_s2[t]));
+    for (size_t k = 0; k < n; k += HN) st<H>(A + k, f * ld<H>(A + k));
     return f;
   }
   // its backward: g = dE/dA' (A' = f A the gated sums, Ag) becomes dE/dA = f (g - h A'),
   // h = (g . A' + f gf) / (a0^2 kappa^2 N), gf = dE/df at fixed A
   void gate_back(int t, T f, const T* Ag, T* g, double gf) const {
-    double dot = 0.0;
-    for (size_t k = 0; k < lay[t].asz; ++k) dot += double(g[k]) * double(Ag[k]);
-    const T h = T((dot + double(f) * gf) / (gate_k2 * gate_n[t]));
-    for (size_t k = 0; k < lay[t].asz; ++k) g[k] = f * (g[k] - h * Ag[k]);
-  }
-
-  // without back-flow, j's message on a bond of atom i loses the reverse bond's order-1 part:
-  // Ie[r] = I_j[r] - f_j (-1)^l Y_r(u) Q_l, Q_l = sum_q g_q bf[(mu_j, mu_i)][l][q][:], f_j: j's layer 0 gate factor
-  template <int NV_> void backflow_Q(const T* tab, const T* blk, int nbs, int b, T* Q) const {
-    const Block& K = lay[1].B[0];
-    constexpr int NM = NV_ ? NV_ : MAXNV;
-    const int nv = NV_ ? NV_ : K.NV, Cp = K.Cp, rg = R_G();
-    for (int l = 0; l < nbf; ++l) {
-      V acc[NM];
-      for (int k = 0; k < nv; ++k) acc[k] = V{};
-      for (int q = 0; q < nb; ++q) {
-        const V s = splat(blk[size_t(rg + q) * nbs + b]);
-        for (int k = 0; k < nv; ++k) acc[k] += s * ld(tab + (size_t(l) * nb + q) * Cp + k * W);
-      }
-      for (int k = 0; k < nv; ++k) st(Q + size_t(l) * Cp + k * W, acc[k]);
-    }
-  }
-  template <int NV_>
-  const T* backflow_fwd(Work& w, const T* tab, const T* blk, int nbs, int b, const T* Ij, T fj) const {
-    const Block& K = lay[1].B[0];
-    const int nv = NV_ ? NV_ : K.NV, Cp = K.Cp, ry = R_Y();
-    backflow_Q<NV_>(tab, blk, nbs, b, w.Q.data());
-    const T* Q = w.Q.data();
-    T* Ie = w.Ie.data();
-    for (int r = 0; r < nbf * nbf; ++r) {
-      const T y = blk[size_t(ry + r) * nbs + b];
-      const V s = splat(fj * ((deg[r] & 1) ? y : -y));
-      const T* q = Q + size_t(deg[r]) * Cp;
-      for (int k = 0; k < nv; ++k) st(Ie + size_t(r) * Cp + k * W, ld(Ij + size_t(r) * Cp + k * W) + s * ld(q + k * W));
-    }
-    return Ie;
+    const size_t n = lay[t].asz;
+    const T h = T((dot(g, Ag, n) + double(f) * gf) / (gate_k2 * gate_n[t]));
+    for (size_t k = 0; k < n; k += HN) st<H>(g + k, f * (ld<H>(g + k) - h * ld<H>(Ag + k)));
   }
 
   static void prefetch(const T* p, size_t n) {
     for (size_t k = 0; k < n; k += 64 / sizeof(T)) __builtin_prefetch(p + k);
   }
+  // row length of a per-bond scratch array: not a multiple of 512 bytes (cache sets)
+  static size_t bond_stride(size_t n) { return (n * sizeof(T)) % 512 ? n : n + W; }
 
-  // A[o][:] += sum over bonds and terms of cg Y[lm] R[deg lm][:] I_j[r][:]
-  template <int NV_, int NL_>
-  void density(const Layer& Ly, Work& w, const Input& in, int i, const T* blk, int nbs, int nbond,
-               const int32_t* bonds, const T* Ib, T* A) const {
+  // The bond sums of a message layer.  With X_l[r] = R_l I[r] (R_l the radial weights of degree l, I the message
+  // on the bond, products over channels) the sums over the bonds run over the pairs (r, lm) alone,
+  //   M[r][lm] = sum_b Y_lm X_l[r],     A[o] = sum over the coupling terms of cg M[r][lm]:
+  // the coupling is contracted once per atom, not per bond.  Backward, gM[r][lm] = sum of cg gA[o], and per bond
+  //   T_l[r] = sum_m Y_lm gM[r][lm],    dE/dI[r] = sum_l R_l T_l[r],   dE/dr = sum_{l, r, c} R'_l T_l[r] I[r],
+  //   dE/dY_lm = sum_{r, c} gM[r][lm] X_l[r].
+  // An atom's own bonds give the gradient of its neighbours' messages: it goes to the chunk's halo rows.
+
+  // a bond's radial rows: R_l, then with back-flow Q_l = sum_q g_q bf[(mu_j, mu_i)][l][q][:]
+  size_t radial_stride() const { return bond_stride(size_t(lay[1].B[0].nl + nbf) * lay[1].B[0].Cp); }
+
+  // the radial rows of every bond of atom i, with DR their derivatives too
+  template <bool DR> void bond_radial(const Layer& Ly, Work& w, const Input& in, int i, const T* blk, int64_t ldb) const {
     const Block& K = Ly.B[0];
-    constexpr int NM = NV_ ? NV_ : MAXNV, LM = NL_ ? NL_ : MAXNL;
-    const int nv = NV_ ? NV_ : K.NV, nl = NL_ ? NL_ : K.nl, Cp = K.Cp, rg = R_G(), ry = R_Y();
-    std::memset(A, 0, sizeof(T) * size_t(K.nbase) * Cp);
-    const size_t isz = size_t(Ly.nI) * Cp;
-    const size_t nt = Ly.yt.size();
-    for (int b = 0; b < nbond; ++b) {
-      const int j = in.cj[bonds[b]];
-      const T* Ij = Ib + size_t(j) * isz;
-      if (b + 1 < nbond) prefetch(Ib + size_t(in.cj[bonds[b + 1]]) * isz, isz);
-      const T* rc = ptab(in.mu[i], in.mu[j]) + K.pC;
-      V R[LM][NM];
-      for (int l = 0; l < nl; ++l)
-        for (int k = 0; k < nv; ++k) R[l][k] = V{};
-      for (int q = 0; q < nb; ++q) {
-        const V s = splat(blk[size_t(rg + q) * nbs + b]);
-        for (int l = 0; l < nl; ++l)
-          for (int k = 0; k < nv; ++k) R[l][k] += s * ld(rc + (size_t(l) * nb + q) * Cp + k * W);
+    const int32_t *sp = seg_sp.data() + in.off[i], *end = seg_end.data() + in.off[i];
+    const size_t rs = radial_stride();
+    const int row = (K.nl + nbf) * K.Cp, use = Ly.bf ? row : K.nl * K.Cp;
+    T** c = w.rows.data();
+    for (int s = 0, b0 = 0; s < nseg[i]; b0 = end[s++])
+      for (int d = 0; d <= int(DR); ++d) {
+        const T* g = blk + (d ? R_DG() : R_G()) * ldb + b0;
+        for (int b = b0; b < end[s]; ++b) c[b - b0] = (d ? w.dR : w.R).data() + b * rs;
+        small<COLS>(K.half, end[s] - b0, use, nb, &g, ldb, ptab(in.mu[i], sp[s]) + pM, row, c, false);
       }
-      if (Ly.bf) Ij = backflow_fwd<NV_>(w, ptab(in.mu[j], in.mu[i]) + bC, blk, nbs, b, Ij, gate ? fgate[j] : T(1));
-      size_t t = 0;
-      while (t < nt) {
-        const int o = Ly.yt[t].o;
-        V acc[NM];
-        for (int k = 0; k < nv; ++k) acc[k] = V{};
-        for (; t < nt && Ly.yt[t].o == o; ++t) {
-          const YTerm& y = Ly.yt[t];
-          const V sv = splat(T(y.cg * blk[size_t(ry + y.lm) * nbs + b]));
-          const T* ij = Ij + size_t(y.r) * Cp;
-          auto term = [&](int l) {
-            for (int k = 0; k < nv; ++k) acc[k] += sv * (R[l][k] * ld(ij + k * W));
-          };
-          if constexpr (NL_ > 0)
-            select<NL_>(y.deg, term);
-          else
-            term(y.deg);
-        }
-        T* Ao = A + size_t(o) * Cp;
-        for (int k = 0; k < nv; ++k) st(Ao + k * W, ld(Ao + k * W) + acc[k]);
-      }
+  }
+  // the messages of atom i's bonds, w.msg[b]: rows of the neighbour's; without back-flow
+  // Ie[r] = I_j[r] + s_r Q_l, s_r = -f_j (-1)^l Y_r(u) (kept in w.sy), f_j: j's layer 0 gate factor
+  void bond_messages(const Layer& Ly, Work& w, const Input& in, int i, const T* blk, int64_t ldb, const T* Ib) const {
+    const Block& K = Ly.B[0];
+    const int n = nact[i], Cp = K.Cp;
+    const int32_t* nj = nbr.data() + in.off[i];
+    const size_t isz = size_t(Ly.nI) * Cp, is = bond_stride(isz), rs = radial_stride();
+    if (!Ly.bf) {
+      for (int b = 0; b < n; ++b) w.msg[b] = Ib + size_t(nj[b]) * isz;
+      return;
     }
-  }
-  void density(const Layer& Ly, Work& w, const Input& in, int i, const T* blk, int nbs, int nbond,
-               const int32_t* bonds, const T* Ib, T* A) const {
-    dispatch(Ly.B[0].NV, [&](auto nv) {
-      dispatch_l(Ly.B[0].nl, [&](auto nl) {
-        this->template density<decltype(nv)::value, decltype(nl)::value>(Ly, w, in, i, blk, nbs, nbond, bonds,
-                                                                           Ib, A);
-      });
-    });
-  }
-  // the bonds of atom k in layer Ln (= t + 1): (a) the gradient of k's message, gathered from
-  // the neighbours' gA through the reverse bonds, Y(-u) = (-1)^l Y(u) (with pair weights the
-  // reverse pair's R); (b) dE/dg, dE/dY of each bond from k's own gA and the neighbour's message
-  template <int NV_, int NL_>
-  void back_bonds(const Layer& Ln, Work& w, const Input& in, int kk, const T* blk, int nbs, int nbond,
-                  const int32_t* bonds, const T* gAk, const T* Ib, const T* gAb, T* gI) const {
-    const Block& K = Ln.B[0];
-    constexpr int NM = NV_ ? NV_ : MAXNV, LM = NL_ ? NL_ : MAXNL;
-    const int nv = NV_ ? NV_ : K.NV, nl = NL_ ? NL_ : K.nl, Cp = K.Cp;
-    const int rg = R_G(), ry = R_Y();
-    constexpr int NY = NL_ ? NL_ * NL_ : (LMAX_SH + 1) * (LMAX_SH + 1);
-    const int nlm = NL_ ? NL_ * NL_ : n_lm_feat;
-    const size_t isz = size_t(Ln.nI) * Cp, asz = size_t(K.nbase) * Cp;
-    const int mk = in.mu[kk];
-    T* dRs = w.dR.data();
-    for (int b = 0; b < nbond; ++b) {
-      const int j = in.cj[bonds[b]];
-      const T* Ij = Ib + size_t(j) * isz;
-      const T* gAj = gAb + size_t(j) * asz;
-      if (b + 1 < nbond) {
-        const size_t jn = in.cj[bonds[b + 1]];
-        prefetch(Ib + jn * isz, isz);
-        prefetch(gAb + jn * asz, asz);
+    const int lds = int(round_up(n, W));
+    for (int b = 0; b < n; ++b) w.fj[b] = gate ? fgate[nj[b]] : T(1);
+    for (int b = n; b < lds; ++b) w.fj[b] = T(0);
+    for (int r = 0; r < Ly.nI; ++r)
+      for (int b = 0; b < n; b += W) {
+        const V y = ld<V>(w.fj.data() + b) * ld<V>(blk + (R_Y() + r) * ldb + b);
+        st<V>(w.sy.data() + size_t(r) * lds + b, (deg[r] & 1) ? y : -y);
       }
-      V R[LM][NM], dR[LM][NM], Rr[LM][NM];
-      for (int l = 0; l < nl; ++l)
-        for (int k = 0; k < nv; ++k) R[l][k] = dR[l][k] = V{};
-      const T* rc = ptab(mk, in.mu[j]) + K.pC;
-      for (int q = 0; q < nb; ++q) {
-        const V s = splat(blk[size_t(rg + q) * nbs + b]);
-        for (int l = 0; l < nl; ++l)
-          for (int k = 0; k < nv; ++k) R[l][k] += s * ld(rc + (size_t(l) * nb + q) * Cp + k * W);
-      }
-      const T* rr = ptab(in.mu[j], mk) + K.pC;
-      for (int l = 0; l < nl; ++l)
-        for (int k = 0; k < nv; ++k) Rr[l][k] = V{};
-      for (int q = 0; q < nb; ++q) {
-        const V s = splat(blk[size_t(rg + q) * nbs + b]);
-        for (int l = 0; l < nl; ++l)
-          for (int k = 0; k < nv; ++k) Rr[l][k] += s * ld(rr + (size_t(l) * nb + q) * Cp + k * W);
-      }
-      T* ey = w.dEdY.data() + size_t(b) * nlmp;
-      V dYv[NY];
-      for (int lm = 0; lm < nlm; ++lm) dYv[lm] = V{};
-      // lm (and so l) known at compile time when nl is: R, dR and dYv stay in registers
-      auto term = [&](const YTerm& y, auto lmc) {
-        constexpr int LMc = decltype(lmc)::value;
-        const int lm = LMc >= 0 ? LMc : y.lm, l = LMc >= 0 ? isqrt(LMc) : y.deg;
-        const T sY = y.cg * blk[size_t(ry + lm) * nbs + b];
-        const V sa = splat((l & 1) ? T(-sY) : sY), sb = splat(sY);
-        T* gi = gI + size_t(y.r) * Cp;
-        const T* gaj = gAj + size_t(y.o) * Cp;
-        const T* gak = gAk + size_t(y.o) * Cp;
-        const T* ij = Ij + size_t(y.r) * Cp;
-        V yacc{};
-        for (int k = 0; k < nv; ++k) {
-          const V rk = R[l][k];
-          st(gi + k * W, ld(gi + k * W) + sa * (Rr[l][k] * ld(gaj + k * W)));
-          const V tq = ld(gak + k * W) * ld(ij + k * W);
-          dR[l][k] += sb * tq;
-          yacc += tq * rk;
-        }
-        dYv[lm] += splat(y.cg) * yacc;
-      };
-      for (const YTerm& y : Ln.yt) {
-        if constexpr (NL_ > 0)
-          select<NL_ * NL_>(y.lm, [&](auto lmc) { term(y, lmc); });
-        else
-          term(y, std::integral_constant<int, -1>());
-      }
-      for (int lm = 0; lm < nlm; ++lm) ey[lm] += hsum(dYv[lm]);
-      for (int l = 0; l < nl; ++l)
-        for (int k = 0; k < nv; ++k) st(dRs + (size_t(b) * nl + l) * Cp + k * W, dR[l][k]);
-    }
-    dispatch_q(nbp / W, [&](auto nq) { this->template radial_back<decltype(nq)::value>(Ln, w, in, kk, nbond, bonds); });
-  }
-  // the same without back-flow: (c) the bond's gradient w.r.t. its message Ie, into dE/dg and dE/dY.
-  // Terms by message row keep its gradients in registers; channels in chunks of CW vectors (R, dR too).
-  template <int NV_, int NL_>
-  void back_bonds_bf(const Layer& Ln, Work& w, const Input& in, int kk, const T* blk, int nbs, int nbond,
-                     const int32_t* bonds, const T* gAk, const T* Ib, const T* gAb, T* gI) const {
-    const Block& K = Ln.B[0];
-    constexpr int LM = NL_ ? NL_ : MAXNL;
-    const int nv = NV_ ? NV_ : K.NV, nl = NL_ ? NL_ : K.nl, Cp = K.Cp, C = K.C;
-    const int rg = R_G(), ry = R_Y();
-    constexpr int NY = NL_ ? NL_ * NL_ : (LMAX_SH + 1) * (LMAX_SH + 1);
-    const int nlm = NL_ ? NL_ * NL_ : n_lm_feat;
-    const size_t isz = size_t(Ln.nI) * Cp, asz = size_t(K.nbase) * Cp;
-    const int mk = in.mu[kk];
-    T* dRs = w.dR.data();
-    T* dQ = w.dQ.data();
-    const T* Q = w.Q.data();
-    for (int b = 0; b < nbond; ++b) {
-      const int j = in.cj[bonds[b]];
-      const T* Ij = Ib + size_t(j) * isz;
-      const T* gAj = gAb + size_t(j) * asz;
-      if (b + 1 < nbond) {
-        const size_t jn = in.cj[bonds[b + 1]];
-        prefetch(Ib + jn * isz, isz);
-        prefetch(gAb + jn * asz, asz);
-      }
-      backflow_Q<NV_>(ptab(in.mu[j], mk) + bC, blk, nbs, b, w.Q.data());
-      const T fj = gate ? fgate[j] : T(1);
-      if (gate) backflow_Q<NV_>(ptab(mk, in.mu[j]) + bC, blk, nbs, b, w.Qr.data());     // of the reverse bond
-      double gfb = 0.0;
-      for (int k = 0; k < nbf * nv; ++k) st(dQ + k * W, V{});
-      T* ey = w.dEdY.data() + size_t(b) * nlmp;
-      V dYv[NY];
-      for (int lm = 0; lm < nlm; ++lm) dYv[lm] = V{};
-      const T* rc = ptab(mk, in.mu[j]) + K.pC;
-      const T* rr = ptab(in.mu[j], mk) + K.pC;
-      // RR: the reverse bond has its own R (pair weights, two species)
-      // vectors k0 .. k0 + cn of the channels (arrays of CW)
-      auto chunk = [&](auto cw, auto rr_, int k0, int cn) {
-        constexpr int CW = decltype(cw)::value;
-        constexpr bool RR = decltype(rr_)::value;
-        V R[LM][CW], dR[LM][CW], Rr[RR ? LM : 1][RR ? CW : 1];
-        for (int l = 0; l < nl; ++l)
-          for (int k = 0; k < cn; ++k) R[l][k] = dR[l][k] = V{};
-        for (int q = 0; q < nb; ++q) {
-          const V s = splat(blk[size_t(rg + q) * nbs + b]);
-          for (int l = 0; l < nl; ++l)
-            for (int k = 0; k < cn; ++k) R[l][k] += s * ld(rc + (size_t(l) * nb + q) * Cp + (k0 + k) * W);
-        }
-        if constexpr (RR) {
-          for (int l = 0; l < nl; ++l)
-            for (int k = 0; k < cn; ++k) Rr[l][k] = V{};
-          for (int q = 0; q < nb; ++q) {
-            const V s = splat(blk[size_t(rg + q) * nbs + b]);
-            for (int l = 0; l < nl; ++l)
-              for (int k = 0; k < cn; ++k) Rr[l][k] += s * ld(rr + (size_t(l) * nb + q) * Cp + (k0 + k) * W);
+    dispatch_v(K.half, [&](auto x) {
+      dispatch(K.NV, [&](auto nvc) {
+        using X = decltype(x);
+        constexpr int N = Lanes<X>::N, NV_ = decltype(nvc)::value;
+        const int nv = NV_ ? NV_ : K.NV;
+        for (int b = 0; b < n; ++b) {
+          const T *Ij = Ib + size_t(nj[b]) * isz, *Q = w.R.data() + b * rs + size_t(K.nl) * Cp;
+          if (b + 3 < n) prefetch(Ib + size_t(nj[b + 3]) * isz, isz);
+          T* Ie = w.Ie.data() + b * is;
+          for (int r = 0; r < Ly.nI; ++r) {
+            const X s = splat<X>(w.sy[size_t(r) * lds + b]);
+            const T* q = Q + size_t(deg[r]) * Cp;
+            for (int k = 0; k < nv; ++k)
+              st<X>(Ie + size_t(r) * Cp + k * N, ld<X>(Ij + size_t(r) * Cp + k * N) + s * ld<X>(q + k * N));
           }
+          w.msg[b] = Ie;
         }
-        for (int r = 0; r < nbf * nbf; ++r) {
-          const int lr = deg[r];
-          const T yr = blk[size_t(ry + r) * nbs + b];
-          const V sy = splat(fj * ((lr & 1) ? yr : -yr));
-          T* gi = gI + size_t(r) * Cp + k0 * W;
-          const T* qr = Q + size_t(lr) * Cp + k0 * W;
-          V ga[CW], ge[CW], ie[CW];
-          for (int k = 0; k < cn; ++k) {
-            ga[k] = gate ? V{} : ld(gi + k * W);
-            ge[k] = V{};
-            ie[k] = ld(Ij + size_t(r) * Cp + (k0 + k) * W) + sy * ld(qr + k * W);
-          }
-          auto term = [&](const YTerm& y, auto lmc) {
-            constexpr int LMc = decltype(lmc)::value;
-            const int lm = LMc >= 0 ? LMc : y.lm, l = LMc >= 0 ? isqrt(LMc) : y.deg;
-            const T sY = y.cg * blk[size_t(ry + lm) * nbs + b];
-            const V sa = splat((l & 1) ? T(-sY) : sY), sb = splat(sY);
-            const T* gaj = gAj + size_t(y.o) * Cp + k0 * W;
-            const T* gak = gAk + size_t(y.o) * Cp + k0 * W;
-            V yacc{};
-            for (int k = 0; k < cn; ++k) {
-              const V rk = R[l][k], gk = ld(gak + k * W);
-              if constexpr (RR)
-                ga[k] += sa * (Rr[l][k] * ld(gaj + k * W));
-              else
-                ga[k] += sa * (rk * ld(gaj + k * W));
-              const V tq = gk * ie[k];
-              dR[l][k] += sb * tq;
-              yacc += tq * rk;
-              ge[k] += sb * (rk * gk);
-            }
-            dYv[lm] += splat(y.cg) * yacc;
-          };
-          for (int t = Ln.yr_off[r]; t < Ln.yr_off[r + 1]; ++t) {
-            const YTerm& y = Ln.ytr[t];
-            if constexpr (NL_ > 0)
-              select<NL_ * NL_>(y.lm, [&](auto lmc) { term(y, lmc); });
-            else
-              term(y, std::integral_constant<int, -1>());
-          }
-          // dIe/dD = -f_j for D = (-1)^l Y Q
-          const T sg = (lr & 1) ? T(1) : T(-1);
-          const V sq = splat(fj * (sg * yr));
-          T* dq = dQ + size_t(lr) * Cp + k0 * W;
-          V acc{};
-          if (gate) {
-            // ga is this bond's share of dE/dI_kk[r], taken by the reverse bond (centre j, sender kk) with
-            // Ie = I_kk - f_kk Y(u) Q', Y(u) of this bond, Q' the reverse bond's back-flow
-            const T* qq = w.Qr.data() + size_t(lr) * Cp + k0 * W;
-            V accr{};
-            for (int k = 0; k < cn; ++k) {
-              accr += ga[k] * ld(qq + k * W);
-              ga[k] += ld(gi + k * W);
-            }
-            gfb -= double(yr) * double(hsum_tree(accr));
-          }
-          for (int k = 0; k < cn; ++k) {
-            st(gi + k * W, ga[k]);
-            acc += ge[k] * ld(qr + k * W);
-            st(dq + k * W, ld(dq + k * W) + sq * ge[k]);
-          }
-          ey[r] += (fj * sg) * hsum_tree(acc);
-        }
-        for (int l = 0; l < nl; ++l)
-          for (int k = 0; k < cn; ++k) st(dRs + (size_t(b) * nl + l) * Cp + (k0 + k) * W, dR[l][k]);
-      };
-      // up to three vectors in one pass, more in pairs: a term's scalar work repeats per chunk,
-      // and wide chunks spill
-      auto chunks = [&](auto rr_) {
-        using Two = std::integral_constant<int, 2>;
-        if constexpr (NV_ > 0 && NV_ <= 3) {
-          chunk(std::integral_constant<int, NV_>(), rr_, 0, NV_);
-        } else {
-          int k0 = 0;
-          for (; k0 + 2 <= nv; k0 += 2) chunk(Two(), rr_, k0, 2);
-          if (k0 < nv) chunk(Two(), rr_, k0, 1);
-        }
-      };
-      if (in.mu[j] != mk)
-        chunks(std::true_type());
-      else
-        chunks(std::false_type());
-      w.gf0 += gfb;
-      const T* tabQ = ptab(in.mu[j], mk) + bQ;
-      T* eg = w.dEdg.data() + size_t(b) * nbp;
-      dispatch_q(nbp / W, [&](auto nqc) {
-        constexpr int NQ_ = decltype(nqc)::value, QM = NQ_ ? NQ_ : MAXQ;
-        const int nq = NQ_ ? NQ_ : nbp / W;
-        V q0[QM], q1[QM];
-        for (int k = 0; k < nq; ++k) {
-          q0[k] = ld(eg + k * W);
-          q1[k] = V{};
-        }
-        for (int l = 0; l < nbf; ++l) {
-          const T* wq = tabQ + size_t(l) * C * nbp;
-          const T* d = dQ + size_t(l) * Cp;
-          int c = 0;
-          for (; c + 1 < C; c += 2) {
-            const V s0 = splat(d[c]), s1 = splat(d[c + 1]);
-            for (int k = 0; k < nq; ++k) {
-              q0[k] += s0 * ld(wq + size_t(c) * nbp + k * W);
-              q1[k] += s1 * ld(wq + size_t(c + 1) * nbp + k * W);
-            }
-          }
-          if (c < C) {
-            const V s0 = splat(d[c]);
-            for (int k = 0; k < nq; ++k) q0[k] += s0 * ld(wq + size_t(c) * nbp + k * W);
-          }
-        }
-        for (int k = 0; k < nq; ++k) st(eg + k * W, q0[k] + q1[k]);
-      });
-      for (int lm = 0; lm < nlm; ++lm) ey[lm] += hsum_tree(dYv[lm]);
-    }
-    dispatch_q(nbp / W, [&](auto nq) { this->template radial_back<decltype(nq)::value>(Ln, w, in, kk, nbond, bonds); });
-  }
-  // dE/dg of every bond += sum_{l, c} dR[l][c] tab[pQ + (l C + c) nbp + :] (dR of the bonds in w.dR)
-  template <int NQ_> void radial_back(const Layer& Ln, Work& w, const Input& in, int kk, int nbond,
-                                      const int32_t* bonds) const {
-    const Block& K = Ln.B[0];
-    constexpr int QM = NQ_ ? NQ_ : MAXQ;
-    const int nq = NQ_ ? NQ_ : nbp / W, nl = K.nl, C = K.C, Cp = K.Cp;
-    for (int b = 0; b < nbond; ++b) {
-      const T* dRs = w.dR.data() + size_t(b) * nl * Cp;
-      const T* Q0 = ptab(in.mu[kk], in.mu[in.cj[bonds[b]]]) + K.pQ;
-      T* eg = w.dEdg.data() + size_t(b) * nbp;
-      V q0[QM], q1[QM];
-      for (int k = 0; k < nq; ++k) {
-        q0[k] = ld(eg + k * W);
-        q1[k] = V{};
-      }
-      for (int l = 0; l < nl; ++l) {
-        const T* wq = Q0 + size_t(l) * C * nbp;
-        const T* d = dRs + size_t(l) * Cp;
-        int c = 0;
-        for (; c + 1 < C; c += 2) {
-          const V s0 = splat(d[c]), s1 = splat(d[c + 1]);
-          for (int k = 0; k < nq; ++k) {
-            q0[k] += s0 * ld(wq + size_t(c) * nbp + k * W);
-            q1[k] += s1 * ld(wq + size_t(c + 1) * nbp + k * W);
-          }
-        }
-        if (c < C) {
-          const V s0 = splat(d[c]);
-          for (int k = 0; k < nq; ++k) q0[k] += s0 * ld(wq + size_t(c) * nbp + k * W);
-        }
-      }
-      for (int k = 0; k < nq; ++k) st(eg + k * W, q0[k] + q1[k]);
-    }
-  }
-  void back_bonds(const Layer& Ln, Work& w, const Input& in, int kk, const T* blk, int nbs, int nbond,
-                  const int32_t* bonds, const T* gAk, const T* Ib, const T* gAb, T* gI) const {
-    dispatch(Ln.B[0].NV, [&](auto nv) {
-      dispatch_l(Ln.B[0].nl, [&](auto nl) {
-        constexpr int NV_ = decltype(nv)::value, NL_ = decltype(nl)::value;
-        if (Ln.bf)
-          this->template back_bonds_bf<NV_, NL_>(Ln, w, in, kk, blk, nbs, nbond, bonds, gAk, Ib, gAb, gI);
-        else
-          this->template back_bonds<NV_, NL_>(Ln, w, in, kk, blk, nbs, nbond, bonds, gAk, Ib, gAb, gI);
       });
     });
   }
 
-  // C[:Mp][:Np] = A @ B: A by rows, B in panels of NR columns
-  static void gemm(int Mp, int K, int Np, const T* A, int lda, const T* Bp, T* Cm, int ldc) {
+  // M[r][lm] of the degrees L0 <= l < L1
+  template <typename X, int L0, int L1> void bond_sum(const Layer& Ly, Work& w, int n, const T* Y, int64_t ldb) const {
+    const Block& K = Ly.B[0];
+    constexpr int N = Lanes<X>::N, LM0 = L0 * L0, NM = L1 * L1 - LM0;
+    const int Cp = K.Cp;
+    const size_t rs = radial_stride(), msz = size_t(n_lm_feat) * Cp;
+    const T *R = w.R.data(), *const* msg = w.msg.data();
+    for (int r = 0; r < Ly.nI; ++r)
+      for (int k = 0; k < Cp; k += N) {
+        X acc[NM];
+#pragma GCC unroll 16
+        for (int m = 0; m < NM; ++m) acc[m] = X{};
+        const size_t at = size_t(r) * Cp + k;
+        const T *Rb = R + k, *Yb = Y;
+        for (int b = 0; b < n; ++b, Rb += rs, ++Yb) {
+          const X I = ld<X>(msg[b] + at);
+#pragma GCC unroll 4
+          for (int l = L0; l < L1; ++l) {
+            const X xl = ld<X>(Rb + size_t(l) * Cp) * I;
+#pragma GCC unroll 16
+            for (int lm = l * l; lm < (l + 1) * (l + 1); ++lm) acc[lm - LM0] += splat<X>(Yb[lm * ldb]) * xl;
+          }
+        }
+        T* M = w.M.data() + r * msz + k;
+#pragma GCC unroll 16
+        for (int m = 0; m < NM; ++m) st<X>(M + size_t(LM0 + m) * Cp, acc[m]);
+      }
+  }
+  // the sums of the vectors v[b W], b < n, added to d(b, sum)
+  template <typename X, typename F> static INLINE void sums_over_bonds(const T* v, int n, F&& d) {
+    T s[4];
+    int b = 0;
+    for (; b + 4 <= n; b += 4) {
+      const X x[4] = {ld<X>(v + b * W), ld<X>(v + (b + 1) * W), ld<X>(v + (b + 2) * W), ld<X>(v + (b + 3) * W)};
+      hsums<X>(x, 4, s);
+#pragma GCC unroll 4
+      for (int e = 0; e < 4; ++e) d(b + e, s[e]);
+    }
+    for (; b < n; ++b) d(b, hsum(ld<X>(v + b * W)));
+  }
+  // through the messages, for the degrees L0 <= l < L1: dE/dI = e into the halo rows (w.hp), dE/dr = d . I into
+  // w.der (a vector per bond); with back-flow, I = I_j + s_r Q_l, also dE/dr += s_r e . Q'_l, dE/dY_r and dE/df_j
+  // (both s_r e . Q_l over Y_r or f_j)
+  template <typename X, int L0, int L1>
+  void bond_back(const Layer& Ly, Work& w, int n, const T* Y, int64_t ldb, T* EY) const {
+    const Block& K = Ly.B[0];
+    constexpr int N = Lanes<X>::N, LM0 = L0 * L0, NM = L1 * L1 - LM0;
+    const int Cp = K.Cp, lds = int(round_up(n, W));
+    const size_t rs = radial_stride(), msz = size_t(n_lm_feat) * Cp;
+    const T *R = w.R.data(), *dR = w.dR.data(), *const* msg = w.msg.data();
+    T *der = w.der.data(), *tq = w.tq.data(), *const* hp = w.hp.data();
+    for (int r = 0; r < Ly.nI; ++r) {
+      const T* sy = w.sy.data() + size_t(r) * lds;
+      const size_t lq = size_t(K.nl + deg[r]) * Cp;
+      for (int k = 0; k < Cp; k += N) {
+        const T* M = w.M.data() + r * msz + k;
+        X g[NM];
+#pragma GCC unroll 16
+        for (int m = 0; m < NM; ++m) g[m] = ld<X>(M + size_t(LM0 + m) * Cp);
+        const size_t at = size_t(r) * Cp + k;
+        auto bonds = [&](auto bfc) __attribute__((always_inline)) {
+          constexpr bool BF = decltype(bfc)::value;
+          for (int b = 0; b < n; ++b) {
+            const T *Yb = Y + b, *Rb = R + b * rs + k, *dRb = dR + b * rs + k;
+            X e{}, d{};
+#pragma GCC unroll 4
+            for (int l = L0; l < L1; ++l) {
+              X t = splat<X>(Yb[l * l * ldb]) * g[l * l - LM0];
+#pragma GCC unroll 16
+              for (int lm = l * l + 1; lm < (l + 1) * (l + 1); ++lm) t += splat<X>(Yb[lm * ldb]) * g[lm - LM0];
+              e += ld<X>(Rb + size_t(l) * Cp) * t;
+              d += ld<X>(dRb + size_t(l) * Cp) * t;
+            }
+            d = d * ld<X>(msg[b] + at);
+            if (BF) {
+              d += splat<X>(sy[b]) * (e * ld<X>(dRb + lq));
+              const X q = e * ld<X>(Rb + lq);
+              st<X>(tq + size_t(b) * W, k ? q + ld<X>(tq + size_t(b) * W) : q);
+            }
+            inc<X>(der + size_t(b) * W, d);
+            inc<X>(hp[b] + at, e);
+          }
+        };
+        if (Ly.bf)
+          bonds(std::true_type());
+        else
+          bonds(std::false_type());
+      }
+      if (Ly.bf) {
+        const T sg = (deg[r] & 1) ? T(1) : T(-1), *Yr = Y + r * ldb;
+        T *ey = EY + r * ldb, *gf = w.gf.data();
+        const T* fj = w.fj.data();
+        sums_over_bonds<X>(tq, n, [&](int b, T v) __attribute__((always_inline)) {
+          ey[b] += sg * fj[b] * v;
+          gf[b] += sg * Yr[b] * v;
+        });
+      }
+    }
+  }
+  // dE/dY_lm of degree l_ at fixed message, of BN bonds from b on, added to their rows EY
+  template <typename X, int l_, int BN> void bond_dY(const Layer& Ly, Work& w, int b, T* EY, int64_t ldb) const {
+    const Block& K = Ly.B[0];
+    constexpr int N = Lanes<X>::N, NM = 2 * l_ + 1;
+    const int Cp = K.Cp;
+    const size_t rs = radial_stride(), msz = size_t(n_lm_feat) * Cp;
+    X acc[NM][BN];
+#pragma GCC unroll 16
+    for (int m = 0; m < NM; ++m)
+#pragma GCC unroll 4
+      for (int e = 0; e < BN; ++e) acc[m][e] = X{};
+    const T *R = w.R.data() + b * rs + size_t(l_) * Cp, *I[BN];
+#pragma GCC unroll 4
+    for (int e = 0; e < BN; ++e) I[e] = w.msg[b + e];
+    for (int r = 0; r < Ly.nI; ++r) {
+      const T* M = w.M.data() + r * msz + size_t(l_ * l_) * Cp;
+      for (int k = 0; k < Cp; k += N) {
+        X x[BN];
+#pragma GCC unroll 4
+        for (int e = 0; e < BN; ++e) x[e] = ld<X>(R + e * rs + k) * ld<X>(I[e] + size_t(r) * Cp + k);
+#pragma GCC unroll 16
+        for (int m = 0; m < NM; ++m) {
+          const X g = ld<X>(M + size_t(m) * Cp + k);
+#pragma GCC unroll 4
+          for (int e = 0; e < BN; ++e) acc[m][e] += g * x[e];
+        }
+      }
+    }
+#pragma GCC unroll 16
+    for (int m = 0; m < NM; ++m) {
+      T s[4], *d = EY + (l_ * l_ + m) * ldb + b;
+      hsums<X>(acc[m], BN, s);
+#pragma GCC unroll 4
+      for (int e = 0; e < BN; ++e) d[e] += s[e];
+    }
+  }
+  template <typename X, int l_> void bonds_dY(const Layer& Ly, Work& w, int n, T* EY, int64_t ldb) const {
+    constexpr int NM = 2 * l_ + 1, BN = 4 * NM + 6 <= VREGS ? 4 : 2 * NM + 4 <= VREGS ? 2 : 1;
+    int b = 0;
+    for (; b + BN <= n; b += BN) bond_dY<X, l_, BN>(Ly, w, b, EY, ldb);
+    if (BN > 2 && b + 2 <= n) {
+      bond_dY<X, l_, (BN > 2 ? 2 : 1)>(Ly, w, b, EY, ldb);
+      b += 2;
+    }
+    for (; b < n; ++b) bond_dY<X, l_, 1>(Ly, w, b, EY, ldb);
+  }
+  // f(integral_constant L0, L1) over ranges of degrees whose sums fit the registers
+  template <typename F> static void degree_ranges(int nl, F&& f) {
+    using std::integral_constant;
+    constexpr int TOP = VREGS == 32 ? 4 : VREGS == 16 ? 3 : 2;
+    with_const<TOP>(std::min(nl, TOP) - 1, [&](auto l) { f(integral_constant<int, 0>(), integral_constant<int, l + 1>()); });
+    for (int l = TOP; l < nl; ++l)
+      with_const<LMAX_SH + 1>(l, [&](auto k) { f(integral_constant<int, k>(), integral_constant<int, k + 1>()); });
+  }
+
+  // A[o][:] = sum over atom i's bonds and terms of cg Y[lm] R[deg lm][:] I[r][:]
+  void density(const Layer& Ly, Work& w, const Input& in, int i, const T* blk, int64_t ldb, const T* Ib, T* A) const {
+    const Block& K = Ly.B[0];
+    const int n = nact[i], Cp = K.Cp;
+    std::memset(A, 0, sizeof(T) * size_t(K.nbase) * Cp);
+    if (n == 0) return;
+    bond_radial<false>(Ly, w, in, i, blk, ldb);
+    bond_messages(Ly, w, in, i, blk, ldb, Ib);
+    dispatch_v(K.half, [&](auto x) {
+      using X = decltype(x);
+      constexpr int N = Lanes<X>::N;
+      degree_ranges(K.nl, [&](auto l0, auto l1) {
+        this->template bond_sum<X, decltype(l0)::value, decltype(l1)::value>(Ly, w, n, blk + R_Y() * ldb, ldb);
+      });
+      for (const YTerm& y : Ly.yt) {
+        const X c = splat<X>(y.cg);
+        const T* M = w.M.data() + (size_t(y.r) * n_lm_feat + y.lm) * Cp;
+        for (int k = 0; k < Cp; k += N) inc<X>(A + size_t(y.o) * Cp + k, c * ld<X>(M + k));
+      }
+    });
+  }
+  // the backward of density: dE/dA of atom i -> dE/dr and dE/dY of its bonds (rows R_ER on, added), and the
+  // gradient of the neighbours' messages (and of their layer 0 gate factors) into the chunk's halo rows
+  void density_back(const Layer& Ly, Work& w, const Input& in, int i, T* blk, int64_t ldb, const T* Ib, const T* gA,
+                    T* halo) const {
+    const Block& K = Ly.B[0];
+    const int n = nact[i], Cp = K.Cp;
+    if (n == 0) return;
+    const int32_t* slot = bslot.data() + in.off[i];
+    const size_t isz = size_t(Ly.nI) * Cp;
+    bond_radial<true>(Ly, w, in, i, blk, ldb);
+    bond_messages(Ly, w, in, i, blk, ldb, Ib);
+    std::memset(w.der.data(), 0, sizeof(T) * size_t(n) * W);
+    for (int b = 0; b < n; ++b) {
+      w.hp[b] = halo + size_t(slot[b]) * hstride;
+      w.gf[b] = T(0);
+    }
+    T *EY = blk + R_EY() * ldb, *ER = blk + R_ER() * ldb;
+    dispatch_v(K.half, [&](auto x) {
+      using X = decltype(x);
+      constexpr int N = Lanes<X>::N;
+      std::memset(w.M.data(), 0, sizeof(T) * isz * n_lm_feat);
+      for (const YTerm& y : Ly.yt) {
+        const X c = splat<X>(y.cg);
+        T* M = w.M.data() + (size_t(y.r) * n_lm_feat + y.lm) * Cp;
+        for (int k = 0; k < Cp; k += N) inc<X>(M + k, c * ld<X>(gA + size_t(y.o) * Cp + k));
+      }
+      degree_ranges(K.nl, [&](auto l0, auto l1) {
+        this->template bond_back<X, decltype(l0)::value, decltype(l1)::value>(Ly, w, n, blk + R_Y() * ldb, ldb, EY);
+      });
+      for (int l = 0; l < K.nl; ++l)
+        with_const<LMAX_SH + 1>(l, [&](auto lc) { this->template bonds_dY<X, decltype(lc)::value>(Ly, w, n, EY, ldb); });
+      sums_over_bonds<X>(w.der.data(), n, [&](int b, T v) __attribute__((always_inline)) { ER[b] += v; });
+    });
+    if (Ly.bf && gate)
+      for (int b = 0; b < n; ++b) w.hp[b][isz] += w.gf[b];
+  }
+
+  // C[:m][:Np] = A @ B: A by rows, B in panels of NR columns
+  template <int M> static void kernel(int kc, const T* __restrict A, int lda, const T* __restrict B, T* __restrict Cm, int ldc) {
+    constexpr int NV = NR / W;
+    V c[M][NV];
+#pragma GCC unroll 8
+    for (int r = 0; r < M; ++r)
+#pragma GCC unroll 2
+      for (int n = 0; n < NV; ++n) c[r][n] = V{};
+    const T* a[M];
+#pragma GCC unroll 8
+    for (int r = 0; r < M; ++r) a[r] = A + size_t(r) * lda;
+    for (int k = 0; k < kc; ++k) {
+      V b[NV];
+#pragma GCC unroll 2
+      for (int n = 0; n < NV; ++n) b[n] = ld<V>(B + n * W);
+      B += NR;
+#pragma GCC unroll 8
+      for (int r = 0; r < M; ++r) {
+        const V x = splat<V>(a[r][k]);
+#pragma GCC unroll 2
+        for (int n = 0; n < NV; ++n) c[r][n] += x * b[n];
+      }
+    }
+#pragma GCC unroll 8
+    for (int r = 0; r < M; ++r)
+#pragma GCC unroll 2
+      for (int n = 0; n < NV; ++n) st<V>(Cm + size_t(r) * ldc + n * W, c[r][n]);
+  }
+  static void gemm(int m, int K, int Np, const T* A, int lda, const T* Bp, T* Cm, int ldc) {
+    static_assert(MR == 6, "kernels of 1 to 6 rows");
+    const int parts = (m + MR - 1) / MR;
     for (int p = 0; p < Np / NR; ++p) {
       const T* B = Bp + size_t(p) * K * NR;
-      for (int i = 0; i < Mp; i += MR) kernel(K, A + size_t(i) * lda, lda, B, Cm + size_t(i) * ldc + size_t(p) * NR, ldc);
+      for (int q = 0, i = 0; q < parts; ++q) {
+        const int r = (m - i + parts - q - 1) / (parts - q);
+        const T* a = A + size_t(i) * lda;
+        T* c = Cm + size_t(i) * ldc + size_t(p) * NR;
+        switch (r) {
+          case 1: kernel<1>(K, a, lda, B, c, ldc); break;
+          case 2: kernel<2>(K, a, lda, B, c, ldc); break;
+          case 3: kernel<3>(K, a, lda, B, c, ldc); break;
+          case 4: kernel<4>(K, a, lda, B, c, ldc); break;
+          case 5: kernel<5>(K, a, lda, B, c, ldc); break;
+          default: kernel<6>(K, a, lda, B, c, ldc);
+        }
+        i += r;
+      }
     }
-  }
-  static inline void kernel(int kc, const T* __restrict A, int lda, const T* __restrict B, T* __restrict Cm, int ldc) {
-#ifdef __wasm__
-    V c[MR] = {};
-    const T* a[MR];
-    for (int r = 0; r < MR; ++r) a[r] = A + size_t(r) * lda;
-    for (int k = 0; k < kc; ++k) {
-      const V b = ld(B);
-      B += NR;
-      for (int r = 0; r < MR; ++r) c[r] += a[r][k] * b;
-    }
-    for (int r = 0; r < MR; ++r) st(Cm + size_t(r) * ldc, c[r]);
-#else
-    V c00{}, c01{}, c10{}, c11{}, c20{}, c21{}, c30{}, c31{}, c40{}, c41{}, c50{}, c51{};
-    const T *a0 = A, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda, *a4 = a3 + lda, *a5 = a4 + lda;
-    for (int k = 0; k < kc; ++k) {
-      const V b0 = ld(B), b1 = ld(B + W);
-      B += NR;
-      T x;
-      x = a0[k]; c00 += x * b0; c01 += x * b1;
-      x = a1[k]; c10 += x * b0; c11 += x * b1;
-      x = a2[k]; c20 += x * b0; c21 += x * b1;
-      x = a3[k]; c30 += x * b0; c31 += x * b1;
-      x = a4[k]; c40 += x * b0; c41 += x * b1;
-      x = a5[k]; c50 += x * b0; c51 += x * b1;
-    }
-    T* c = Cm;
-    st(c, c00); st(c + W, c01); c += ldc;
-    st(c, c10); st(c + W, c11); c += ldc;
-    st(c, c20); st(c + W, c21); c += ldc;
-    st(c, c30); st(c + W, c31); c += ldc;
-    st(c, c40); st(c + W, c41); c += ldc;
-    st(c, c50); st(c + W, c51);
-#endif
   }
 
-  // site energies of rows 0..m-1 of x (block of Mp rows, species mu[]), and gx = dE/dx
+  // site energies of the m rows of x (species mu[]), and gx = dE/dx
   // with the core switch: cw the switch of each row; hs the readout's sum over the head, before scale
-  void readout(Work& w, int m, int Mp, const int32_t* mu, double* e, const double* cw, double* hs) const {
+  void readout(Work& w, int m, const int32_t* mu, double* e, const double* cw, double* hs) const {
     const int H = int(mlp.size());
     for (int h = 0; h < H; ++h) {
       const Dense& D = mlp[h];
       const T* in = h ? w.a[h - 1].data() : w.x.data();
       const int lda = h ? mlp[h - 1].nout_p : F_ld;
       T* z = w.z[h].data();
-      gemm(Mp, D.nin, D.nout_p, in, lda, D.Wf.data(), z, D.nout_p);
+      gemm(m, D.nin, D.nout_p, in, lda, D.Wf.data(), z, D.nout_p);
       T* a = w.a[h].data();
       T* s = w.s[h].data();
-      for (int i = 0; i < Mp; ++i) {
-        const T* b = D.bias.data() + (h == 0 ? size_t(i < m ? mu[i] : 0) * D.nout_p : 0);
-        T* zi = z + size_t(i) * D.nout_p;
-        for (int n = 0; n < D.nout_p; n += W) {
-          const V zz = ld(zi + n) + ld(b + n);
-          const V sg = splat(T(1)) / (splat(T(1)) + vexp(-zz));
-          st(zi + n, zz);
-          st(s + size_t(i) * D.nout_p + n, sg);
-          st(a + size_t(i) * D.nout_p + n, zz * sg);
+      for (int i = 0; i < m; ++i) {
+        const T* b = D.bias.data() + (h == 0 ? size_t(mu[i]) * D.nout_p : 0);
+        const size_t at = size_t(i) * D.nout_p;
+        for (int n = 0; n < D.nout_p; n += W) {    // a = z sigmoid(z), s = da/dz
+          const V zz = ld<V>(z + at + n) + ld<V>(b + n);
+          const V sg = splat<V>(T(1)) / (splat<V>(T(1)) + vexp(-zz));
+          st<V>(a + at + n, zz * sg);
+          st<V>(s + at + n, sg * (splat<V>(T(1)) + zz * (splat<V>(T(1)) - sg)));
         }
       }
     }
     // energies and the gradient at the last layer's pre-activation
     const Dense& DL = mlp.back();
-    for (int i = 0; i < Mp; ++i) {
-      const T* hd = head.data() + size_t(i < m ? mu[i] : 0) * DL.nout_p;
-      const T* a = w.a[H - 1].data() + size_t(i) * DL.nout_p;
-      const T* z = w.z[H - 1].data() + size_t(i) * DL.nout_p;
-      const T* s = w.s[H - 1].data() + size_t(i) * DL.nout_p;
-      T* g = w.g[H - 1].data() + size_t(i) * DL.nout_p;
-      const T sc = T(cw && i < m ? scale * cw[i] : scale);
+    for (int i = 0; i < m; ++i) {
+      const size_t at = size_t(i) * DL.nout_p;
+      const T *hd = head.data() + size_t(mu[i]) * DL.nout_p, *a = w.a[H - 1].data() + at, *s = w.s[H - 1].data() + at;
+      T* g = w.g[H - 1].data() + at;
+      const V sc = splat<V>(T(cw ? scale * cw[i] : scale));
       V acc{};
       for (int n = 0; n < DL.nout_p; n += W) {
-        const V hv = ld(hd + n), sg = ld(s + n), zz = ld(z + n);
-        acc += hv * ld(a + n);
-        st(g + n, (sc * hv) * (sg * (splat(T(1)) + zz * (splat(T(1)) - sg))));
+        const V hv = ld<V>(hd + n);
+        acc += hv * ld<V>(a + n);
+        st<V>(g + n, (sc * hv) * ld<V>(s + n));
       }
-      if (i < m) {
-        e[i] = double(hsum(acc)) * scale + e0[mu[i]];
-        if (hs) hs[i] = double(hsum(acc));
-      }
+      hs[i] = double(hsum(acc));
+      e[i] = hs[i] * scale + e0[mu[i]];
     }
     for (int h = H - 1; h >= 0; --h) {
       const Dense& D = mlp[h];
       T* gin = h ? w.g[h - 1].data() : w.gx.data();
       const int ldg = h ? mlp[h - 1].nout_p : mlp[0].nin_p;
-      gemm(Mp, D.nout, D.nin_p, w.g[h].data(), D.nout_p, D.Wb.data(), gin, ldg);
+      gemm(m, D.nout, D.nin_p, w.g[h].data(), D.nout_p, D.Wb.data(), gin, ldg);
       if (h) {                                       // through the previous activation
-        const Dense& Dp = mlp[h - 1];
-        for (int i = 0; i < Mp; ++i) {
-          T* gi = gin + size_t(i) * Dp.nout_p;
-          const T* z = w.z[h - 1].data() + size_t(i) * Dp.nout_p;
-          const T* s = w.s[h - 1].data() + size_t(i) * Dp.nout_p;
-          for (int n = 0; n < Dp.nout_p; n += W) {
-            const V sg = ld(s + n), zz = ld(z + n);
-            st(gi + n, ld(gi + n) * (sg * (splat(T(1)) + zz * (splat(T(1)) - sg))));
-          }
-        }
+        const T* s = w.s[h - 1].data();
+        for (size_t n = 0; n < size_t(m) * ldg; n += W) st<V>(gin + n, ld<V>(gin + n) * ld<V>(s + n));
       }
     }
   }
 
-  // out[:ld] = sum_f sum_c A[rows[f * step]][c] Wm[f][c][:]
-  template <int NV_> static void project(const Block& K, const T* A, const int* rows, int step, int nf, const T* Wm,
-                                         int ld_, T* out) {
-    constexpr int NM = NV_ ? NV_ : MAXNV;
-    const int nv = NV_ ? NV_ : ld_ / W;
-    V acc[NM];
-    for (int k = 0; k < nv; ++k) acc[k] = V{};
-    for (int f = 0; f < nf; ++f) {
-      const T* a = A + size_t(rows[size_t(f) * step]) * K.Cp;
-      const T* wf = Wm + size_t(f) * K.C * ld_;
-      for (int c = 0; c < K.C; ++c) {
-        const V s = splat(a[c]);
-        for (int k = 0; k < nv; ++k) acc[k] += s * ld(wf + size_t(c) * ld_ + k * W);
-      }
-    }
-    for (int k = 0; k < nv; ++k) st(out + k * W, acc[k]);
-  }
-  // the last layer's projections: per degree Pg (2l+1 rows of rp), the bispectrum's base rows in Pb
-  void gram_project(const Block& K, const T* A, T* Pg, T* Pb) const {
+  // the last layer's projections: per degree Pg (2l+1 rows of rp), the bispectrum's base rows in Pb:
+  // out[m][:] = sum_f sum_c A[rows[f][m]][c] W[f][c][:], both side by side in one product
+  void gram_project(const Block& K, Work& w, const T* A, T* Pg, T* Pb) const {
     const Gram& g = gram;
     const Block& Bk = g.bis;
+    const T* a[2 * LMAX_SH + 1];
+    T *c[2 * LMAX_SH + 1], *in = w.gin.data(), *out = w.gout.data();
     for (int l = 0; l <= lmax_feat; ++l) {
-      const int nm = 2 * l + 1, nf = int(g.rows[l].size()) / nm;
-      for (int mm = 0; mm < nm; ++mm) {
-        const int* rows = g.rows[l].data() + mm;
-        T* p = Pg + g.poff[l] + size_t(mm) * g.rp;
-        T* q = Pb + size_t(l * l + mm) * Bk.Cp;
-        dispatch(g.rp / W, [&](auto nv) { project<decltype(nv)::value>(K, A, rows, nm, nf, g.G[l].data(), g.rp, p); });
-        dispatch(Bk.NV, [&](auto nv) { project<decltype(nv)::value>(K, A, rows, nm, nf, g.Bm[l].data(), Bk.Cp, q); });
+      const int nm = 2 * l + 1, nf = int(g.rows[l].size()) / nm, ldi = int(round_up(nf * K.C, W)) + W;
+      for (int m = 0; m < nm; ++m) {
+        for (int f = 0; f < nf; ++f)               // ascending columns: the next one covers the spare lanes
+          copy_lanes(in + size_t(m) * ldi + f * K.C, A + size_t(g.rows[l][size_t(f) * nm + m]) * K.Cp, K.C);
+        a[m] = in + size_t(m) * ldi;
+        c[m] = out + size_t(m) * g.wp;
+      }
+      small(false, nm, g.wp, nf * K.C, a, 1, g.Wf[l].data(), g.wp, c, false);
+      for (int m = 0; m < nm; ++m) {
+        std::memcpy(Pg + g.poff[l] + size_t(m) * g.rp, c[m], sizeof(T) * g.r);
+        std::memcpy(Pb + size_t(l * l + m) * Bk.Cp, c[m] + g.r, sizeof(T) * g.rb);
       }
     }
   }
-  // the last layer's features from its A: its scalars, the Gram matrices, the bispectrum
-  void gram_forward(const Block& K, Work& w, const T* A, T* x) const {
+  // the last layer's features from its A: its scalars, the Gram matrices, the bispectrum.  Pg and Pb (all its
+  // rows) are kept for gram_back
+  void gram_forward(const Block& K, Work& w, const T* A, T* Pg, T* Pb, T* x) const {
     const Gram& g = gram;
-    T* Pg = w.Pg.data();
-    T* Pb = w.Pb.data();
     copy_features(K, A, x);
-    gram_project(K, A, Pg, Pb);
+    std::memset(Pb, 0, sizeof(T) * size_t(g.bis.nbase) * g.bis.Cp);
+    gram_project(K, w, A, Pg, Pb);
     for (int l = 0; l <= lmax_feat; ++l) {
       const T* P = Pg + g.poff[l];
-      T* out = x + g.foff + l * g.npair;
-      for (int i = 0; i < g.r; ++i)
+      T* out = w.tri.data();                       // the upper triangle; whole vectors, the next row over the spare lanes
+      for (int i = 0; i < g.r; out += g.r - i, ++i)
         for (int j = i; j < g.r; j += W) {
           V acc{};
-          for (int mm = 0; mm < 2 * l + 1; ++mm) acc += splat(P[size_t(mm) * g.rp + i]) * ld(P + size_t(mm) * g.rp + j);
-          const int n = std::min(W, g.r - j);
-          if (n == W)
-            st(out, acc);
-          else
-            for (int e = 0; e < n; ++e) out[e] = acc[e];
-          out += n;
+          for (int m = 0; m <= 2 * l; ++m) acc += splat<V>(P[size_t(m) * g.rp + i]) * ld<V>(P + size_t(m) * g.rp + j);
+          st<V>(out + (j - i), acc);
         }
+      std::memcpy(x + g.foff + l * g.npair, w.tri.data(), sizeof(T) * g.npair);
     }
     products_forward(g.bis, Pb);
     copy_features(g.bis, Pb, x);
   }
   // gx (the features' gradient) -> gA of the last layer (nbase rows)
-  void gram_back(const Block& K, Work& w, const T* A, const T* gx, T* gA) const {
+  void gram_back(const Block& K, Work& w, const T* Pg, const T* Pb, const T* gx, T* gA) const {
     const Gram& g = gram;
     const Block& Bk = g.bis;
-    T* Pg = w.Pg.data();
-    T* dPg = w.dPg.data();
-    T* Pb = w.Pb.data();
-    T* gPb = w.gPb.data();
-    T* Gs = w.Gs.data();
-    gram_project(K, A, Pg, Pb);
-    products_forward(Bk, Pb);
+    T *in = w.gin.data(), *out = w.gout.data(), *gPb = w.gPb.data(), *Gs = w.Gs.data();
     std::memset(gPb, 0, sizeof(T) * size_t(Bk.nrows) * Bk.Cp);
     add_features(Bk, gx, gPb);
     products_backward(Bk, Pb, gPb);
-    const int r = g.r, nvr = g.rp / W;
+    std::memset(gA, 0, sizeof(T) * size_t(K.nbase) * K.Cp);
+    add_features(K, gx, gA);
+    const int r = g.r;
+    const T* a[2 * LMAX_SH + 1];
+    T* d[2 * LMAX_SH + 1];
     for (int l = 0; l <= lmax_feat; ++l) {
       const T* gg = gx + g.foff + l * g.npair;
       for (int i = 0; i < r; ++i) {
@@ -2023,193 +2040,317 @@ template <typename T> struct Engine {
           Gs[size_t(j) * g.rp + i] = *gg;
         }
       }
-      dispatch(nvr, [&](auto nvc) {
-        constexpr int NV_ = decltype(nvc)::value, NM = NV_ ? NV_ : MAXNV;
-        const int nv = NV_ ? NV_ : nvr;
-        for (int mm = 0; mm < 2 * l + 1; ++mm) {
-          const T* P = Pg + g.poff[l] + size_t(mm) * g.rp;
-          T* dP = dPg + g.poff[l] + size_t(mm) * g.rp;
-          V acc[NM];
-          for (int k = 0; k < nv; ++k) acc[k] = V{};
-          for (int b = 0; b < r; ++b) {
-            const V s = splat(P[b]);
-            for (int k = 0; k < nv; ++k) acc[k] += s * ld(Gs + size_t(b) * g.rp + k * W);
-          }
-          for (int k = 0; k < nv; ++k) st(dP + k * W, acc[k]);
-        }
-      });
-    }
-    std::memset(gA, 0, sizeof(T) * size_t(K.nbase) * K.Cp);
-    add_features(K, gx, gA);
-    dispatch(K.NV, [&](auto nvc) {
-      constexpr int NV_ = decltype(nvc)::value, NM = NV_ ? NV_ : MAXNV;
-      const int nv = NV_ ? NV_ : K.NV;
-      for (int l = 0; l <= lmax_feat; ++l) {
-        const int nm = 2 * l + 1, nf = int(g.rows[l].size()) / nm;
-        for (int mm = 0; mm < nm; ++mm) {
-          const T* dP = dPg + g.poff[l] + size_t(mm) * g.rp;
-          const T* dq = gPb + size_t(l * l + mm) * Bk.Cp;
-          for (int f = 0; f < nf; ++f) {
-            T* d = gA + size_t(g.rows[l][size_t(f) * nm + mm]) * K.Cp;
-            const T* GT = g.GT[l].data() + size_t(f) * r * K.Cp;
-            const T* BT = g.BT[l].data() + size_t(f) * g.rb * K.Cp;
-            V acc[NM];
-            for (int k = 0; k < nv; ++k) acc[k] = ld(d + k * W);
-            for (int c = 0; c < r; ++c) {
-              const V s = splat(dP[c]);
-              for (int k = 0; k < nv; ++k) acc[k] += s * ld(GT + size_t(c) * K.Cp + k * W);
-            }
-            for (int c = 0; c < g.rb; ++c) {
-              const V s = splat(dq[c]);
-              for (int k = 0; k < nv; ++k) acc[k] += s * ld(BT + size_t(c) * K.Cp + k * W);
-            }
-            for (int k = 0; k < nv; ++k) st(d + k * W, acc[k]);
-          }
-        }
+      const int nm = 2 * l + 1, nf = int(g.rows[l].size()) / nm, ldi = int(round_up(g.r + g.rb, W)) + W, ldo = nf * K.Cp;
+      for (int m = 0; m < nm; ++m) {
+        a[m] = Pg + g.poff[l] + size_t(m) * g.rp;
+        d[m] = in + size_t(m) * ldi;
       }
-    });
+      small(g.half, nm, g.rp, r, a, 1, Gs, g.rp, d, false);
+      for (int m = 0; m < nm; ++m) {
+        std::memcpy(d[m] + r, gPb + size_t(l * l + m) * Bk.Cp, sizeof(T) * g.rb);
+        a[m] = d[m];
+        d[m] = out + size_t(m) * ldo;
+      }
+      small(K.half, nm, ldo, r + g.rb, a, 1, g.Wb[l].data(), ldo, d, false);
+      for (int f = 0; f < nf; ++f)
+        for (int m = 0; m < nm; ++m) {
+          T *t = gA + size_t(g.rows[l][size_t(f) * nm + m]) * K.Cp, *o = d[m] + f * K.Cp;
+          for (int k = 0; k < K.Cp; k += HN) inc<H>(t + k, ld<H>(o + k));
+        }
+    }
   }
 
   void prepare(int n, int64_t n_cand, int nthreads) {
     Abuf.resize(L);
     Ibuf.resize(L);
-    gAbuf.resize(L);
     gfeat.resize(L);
     for (int t = 0; t < L; ++t) {
       const Layer& Ly = lay[t];
-      if (t < L - 1) Abuf[t].reserve(size_t(n) * Ly.asz);
-      if (t >= 1) {
-        Ibuf[t].reserve(size_t(n) * Ly.nI * Ly.B[0].Cp);
-        gAbuf[t].reserve(size_t(n) * Ly.asz);
+      if (t < L - 1) {
+        Abuf[t].reserve(size_t(n) * Ly.asz);
+        gfeat[t].reserve(size_t(n) * Ly.gsz);
       }
-      if (t < L - 1) gfeat[t].reserve(size_t(n) * Ly.gsz);
+      if (t >= 1) Ibuf[t].reserve(size_t(n) * Ly.nI * Ly.B[0].Cp);
     }
     nact.reserve(size_t(n));
-    act.reserve(size_t(std::max<int64_t>(n_cand, 1)));
-    dvec.reserve(size_t(3 * std::max<int64_t>(n_cand, 1)));
+    nseg.reserve(size_t(n));
+    boff.reserve(size_t(n));
+    const size_t nc = size_t(std::max<int64_t>(n_cand, 1));
+    act.reserve(nc);
+    nbr.reserve(nc);
+    bslot.reserve(nc);
+    seg_sp.reserve(nc);
+    seg_end.reserve(nc);
+    dvec.reserve(3 * nc);
     eat.reserve(size_t(n));
     if (gate) fgate.reserve(size_t(L) * n);
     if (core) {
       core_c.reserve(size_t(n));
       core_dc.reserve(size_t(n));
     }
-    goff.reserve(size_t(n) + 1);
     if (int(work.size()) < nthreads) work.resize(nthreads);
   }
-  void prepare_work(Work& w, int maxdeg) const {
-    const int Mp = MB, deg_ = int(round_up(std::max(maxdeg, 1), W));
-    w.x.reserve(size_t(Mp) * F_ld);
-    w.gx.reserve(size_t(Mp) * mlp[0].nin_p);
-    const int H = int(mlp.size());
-    if (int(w.z.size()) < H) {
-      w.z.resize(H);
-      w.a.resize(H);
-      w.s.resize(H);
-      w.g.resize(H);
+  void prepare_work(Work& w, int n, int nchunk, int maxdeg) const {
+    const int d = int(round_up(std::max(maxdeg, 1), W)) + W;
+    w.x.reserve(size_t(MB) * F_ld);
+    w.gx.reserve(size_t(MB) * mlp[0].nin_p);
+    const int H_ = int(mlp.size());
+    if (int(w.z.size()) < H_) {
+      w.z.resize(H_);
+      w.a.resize(H_);
+      w.s.resize(H_);
+      w.g.resize(H_);
     }
-    for (int h = 0; h < H; ++h) {
-      const size_t sz = size_t(Mp) * mlp[h].nout_p;
-      w.z[h].reserve(sz);
-      w.a[h].reserve(sz);
-      w.s[h].reserve(sz);
-      w.g[h].reserve(sz);
-    }
-    size_t rows = 0, asz = 0, ni = 0, rl = 0;
-    for (const Layer& Ly : lay) {
-      for (const Block& K : Ly.B) {
-        rows = std::max(rows, size_t(K.nrows) * K.Cp);
-        rl = std::max(rl, size_t(K.nl) * K.Cp);
-      }
-      asz = std::max(asz, Ly.asz);
-      ni = std::max(ni, size_t(std::max(Ly.nI, 1)) * Ly.B[0].Cp);
-    }
+    for (int h = 0; h < H_; ++h)
+      for (auto* v : {&w.z[h], &w.a[h], &w.s[h], &w.g[h]}) v->reserve(size_t(MB) * mlp[h].nout_p);
+    size_t rows = 0;
+    for (const Layer& Ly : lay)
+      for (const Block& K : Ly.B) rows = std::max(rows, size_t(K.nrows) * K.Cp);
     w.P.reserve(rows);
     w.gP.reserve(rows);
-    w.gI.reserve(ni);
-    w.dR.reserve(size_t(deg_) * rl);
-    w.blockA.reserve(size_t(MB) * asz);
-    if (gate) w.gA0.reserve(lay[0].asz);
-    if (squash) w.dx.reserve(size_t(Mp) * F_ld);
-    w.dEdg.reserve(size_t(deg_) * nbp);
-    w.dEdY.reserve(size_t(deg_) * nlmp);
-    w.ga.reserve(size_t(deg_) * nbp);
-    w.dgeo.reserve(size_t(deg_) * (nb + 3 * n_lm));
-    w.G.reserve(size_t(deg_) * n_lm * nbp);
-    w.dG.reserve(size_t(deg_) * n_lm * nbp);
-    w.dGT.reserve(size_t(deg_) * nb * nlmp);
-    w.Ie.reserve(ni);
-    w.Q.reserve(size_t(nbf) * lay[1].B[0].Cp);
-    w.Qr.reserve(size_t(nbf) * lay[1].B[0].Cp);
-    w.dQ.reserve(size_t(nbf) * lay[1].B[0].Cp);
-    if (!w.Pg.p) w.Pg.zeros(gram.psz + W);         // the triangle's vectors read past a row's end
-    w.dPg.reserve(gram.psz);
+    w.gI.reserve(size_t(MB) * hstride);
+    w.blockA.reserve(size_t(MB) * lay[L - 1].asz);
+    if (!w.gA0.p) w.gA0.zeros(lay[0].asz);        // the spare columns between layer 0's blocks stay zero
+    for (int t = 1; t < L; ++t) {
+      const Layer& Ly = lay[t];
+      const Block& K = Ly.B[0];
+      w.cat.reserve(Ly.catsz);
+      const size_t is = d * bond_stride(size_t(Ly.nI) * K.Cp);
+      w.R.reserve(d * radial_stride());
+      w.dR.reserve(d * radial_stride());
+      w.Ie.reserve(is);
+      w.M.reserve(size_t(Ly.nI) * n_lm_feat * K.Cp);
+      w.gAt.reserve(Ly.asz);
+    }
+    w.der.reserve(size_t(d) * W);
+    w.tq.reserve(size_t(d) * W);
+    w.sy.reserve(size_t(nbf * nbf) * d);
+    w.fj.reserve(d);
+    w.gf.reserve(d);
+    if (squash) w.dx.reserve(size_t(MB) * F_ld);
+    w.ga.reserve(size_t(d) * nbp);
+    w.Al.reserve(size_t(2 * lmax + 1) * round_up(chan[0], W) + W);
+    w.G.reserve(size_t(std::min(d, S)) * n_lm * nbp);
+    w.dG.reserve(size_t(std::min(d, S)) * n_lm * nbp);
+    w.er.reserve(size_t(1 + n_lm) * (d + W));
+    if (!w.Pg.p || w.Pg.n < MB * gram.psz + W) w.Pg.zeros(MB * gram.psz + W);  // the triangle's vectors read past a row's end
+    {
+      size_t in = 0, out = 0;
+      const Block& K = lay[L - 1].B[0];
+      for (int l = 0; l <= lmax_feat; ++l) {
+        const size_t nm = 2 * l + 1, nf = gram.rows[l].size() / nm;
+        in = std::max(in, nm * (std::max<size_t>(nf * K.C, gram.r + gram.rb) + 2 * W));
+        out = std::max(out, nm * std::max<size_t>(gram.wp, nf * K.Cp));
+      }
+      w.gin.reserve(in);
+      w.gout.reserve(out);
+    }
     if (!w.Gs.p) w.Gs.zeros(size_t(gram.r) * gram.rp);
-    w.Pb.reserve(size_t(gram.bis.nrows) * gram.bis.Cp);
+    w.tri.reserve(size_t(gram.npair) + 2 * W);
+    w.Pb.reserve(size_t(MB) * gram.bis.nrows * gram.bis.Cp);
     w.gPb.reserve(size_t(gram.bis.nrows) * gram.bis.Cp);
-    if (int(w.bspec.size()) < deg_) w.bspec.resize(deg_);
-    w.slist.reserve(deg_);
+    if (int(w.rows.size()) < d) {
+      w.rows.resize(d);
+      w.msg.resize(d);
+      w.hp.resize(d);
+      w.r2.resize(d);
+      w.tmp.resize(d);
+    }
+    w.count.assign(std::max(nchunk, S), 0);
+    if (int(w.stamp.size()) < n) {
+      w.stamp.assign(n, 0);
+      w.slot.resize(n);
+      w.epoch = 0;
+    }
   }
   void copy_features(const Block& Ly, const T* P, T* x) const {
     for (size_t f = 0; f < Ly.frows.size(); ++f)
       std::memcpy(x + Ly.foff + f * Ly.C, P + size_t(Ly.frows[f]) * Ly.Cp, sizeof(T) * Ly.C);
   }
   void add_features(const Block& Ly, const T* gx, T* gP) const {
-    for (size_t f = 0; f < Ly.frows.size(); ++f) {
-      T* d = gP + size_t(Ly.frows[f]) * Ly.Cp;
-      const T* s = gx + Ly.foff + f * Ly.C;
-      for (int c = 0; c < Ly.C; ++c) d[c] += s[c];
-    }
-  }
-  void zero_bond_grads(Work& w, int nbond) const {
-    std::memset(w.dEdg.data(), 0, sizeof(T) * size_t(nbond) * nbp);
-    std::memset(w.dEdY.data(), 0, sizeof(T) * size_t(nbond) * nlmp);
+    for (size_t f = 0; f < Ly.frows.size(); ++f)
+      add_lanes(gP + size_t(Ly.frows[f]) * Ly.Cp, gx + Ly.foff + f * Ly.C, Ly.C);
   }
 
-  // BACK stage of layer t (t + 1's gradient known): atom k
-  void back_atom(Work& w, const Input& in, int t, int k, int nbond, const int32_t* bonds) {
-    const Layer& Ln = lay[t + 1];
-    const Layer& Ly = lay[t];
-    const Block& Kn = Ln.B[0];
-    const T* blk = geo.data() + goff[k];
-    const int nbs = int(round_up(nbond, W));
-    if (t == 0) species_map(w, in, nbond, bonds);
-    zero_bond_grads(w, nbond);
-    T* gI = w.gI.data();
-    std::memset(gI, 0, sizeof(T) * size_t(Ln.nI) * Kn.Cp);
-    w.gf0 = 0.0;
-    back_bonds(Ln, w, in, k, blk, nbs, nbond, bonds, gAbuf[t + 1].data() + size_t(k) * Ln.asz,
-               Ibuf[t + 1].data(), gAbuf[t + 1].data(), gI);
-    // gP of each block of layer t: readout features + the reduction; then its products
-    T* gP = w.gP.data();
-    T* P = w.P.data();
+  // FILTER: the candidates of atom i inside rcut, by species; ZBL
+  void filter_atom(Work& w, const Input& in, int i) {
+    const int64_t o0 = in.off[i];
+    const int nc = int(in.off[i + 1] - o0), mi = in.mu[i];
+    const double rc2 = rcut * rcut, px = in.pos[3 * i], py = in.pos[3 * i + 1], pz = in.pos[3 * i + 2];
+    const double* pair_rc2 = vc_rc2.empty() ? nullptr : vc_rc2.data() + size_t(mi) * S;
+    int32_t *bonds = act.data() + o0, *nj = nbr.data() + o0, *tmp = w.tmp.data();
+    const int32_t* cj = in.cj + o0;
+    const double* sh = in.csh + 3 * o0;
+    double* r2s = w.r2.data();
+    for (int c = 0; c < nc; ++c) {
+      const double* pj = in.pos + 3 * size_t(cj[c]);
+      const double vx = pj[0] - px + sh[3 * c], vy = pj[1] - py + sh[3 * c + 1], vz = pj[2] - pz + sh[3 * c + 2];
+      r2s[c] = vx * vx + vy * vy + vz * vz;
+    }
+    int n = 0;
+    if (pair_rc2) {
+      for (int c = 0; c < nc; ++c) {
+        tmp[n] = c;
+        n += int(r2s[c] < rc2) & int(r2s[c] < pair_rc2[in.mu[cj[c]]]);
+      }
+    } else {
+      for (int c = 0; c < nc; ++c) {
+        tmp[n] = c;
+        n += int(r2s[c] < rc2);
+      }
+    }
+    // species in the order they appear, their bonds in the order of the list
+    int32_t *sp = seg_sp.data() + o0, *end = seg_end.data() + o0;
+    int ns = 0;
+    int32_t* count = w.count.data();
+    for (int b = 0; b < n; ++b) {
+      const int mu = in.mu[cj[tmp[b]]];
+      if (count[mu]++ == 0) sp[ns++] = mu;
+    }
+    for (int s = 0, at = 0; s < ns; ++s) {
+      const int m = count[sp[s]];
+      count[sp[s]] = at;
+      at += m;
+      end[s] = at;
+    }
+    for (int b = 0; b < n; ++b) {
+      const int c = tmp[b], j = cj[c], at = count[in.mu[j]]++;
+      bonds[at] = int32_t(o0 + c);
+      nj[at] = j;
+    }
+    for (int s = 0; s < ns; ++s) count[sp[s]] = 0;
+    nact[i] = n;
+    nseg[i] = ns;
+    double ez = 0.0;
+    for (int b = 0; b < n; ++b) {
+      const int64_t c = bonds[b];
+      T* dv = dvec.data() + 3 * c;
+      dv[0] = dv[1] = dv[2] = T(0);
+      if (!zbl) continue;
+      const double r2 = r2s[c - o0], rmax = zbl_rmax[size_t(mi) * S + in.mu[nj[b]]];
+      if (r2 >= rmax * rmax) continue;
+      const double r = std::max(std::sqrt(r2), 1e-8);
+      double e, de;
+      repulsion(r, zbl_z[mi], zbl_z[in.mu[nj[b]]], rmax, &e, &de);
+      ez += 0.5 * e;
+      const double *pj = in.pos + 3 * size_t(nj[b]), *s = in.csh + 3 * c;
+      dv[0] = T(0.5 * de * (pj[0] - px + s[0]) / r);
+      dv[1] = T(0.5 * de * (pj[1] - py + s[1]) / r);
+      dv[2] = T(0.5 * de * (pj[2] - pz + s[2]) / r);
+    }
+    eat[i] = ez;
+    if (core) {
+      const double u = std::min(std::max(ez / zc, 0.0), 1.0), v = 1.0 - u;
+      core_c[i] = 1.0 - u * u * u * (10.0 - 15.0 * u + 6.0 * u * u);
+      core_dc[i] = -30.0 * u * u * v * v / zc;
+    }
+  }
+  // the neighbours of a chunk, a halo row each, ordered by their own chunk; every bond's row
+  void chunk_halo(Work& w, const Input& in, Chunk& ck) {
+    ck.atoms.clear();
+    ck.to.clear();
+    if (++w.epoch == INT32_MAX) {
+      std::fill(w.stamp.begin(), w.stamp.end(), 0);
+      w.epoch = 1;
+    }
+    std::vector<int32_t>& seen = w.list;
+    seen.clear();
+    int nb_ = 0;
+    for (int i = ck.i0; i < ck.i1; ++i) {
+      const int32_t* nj = nbr.data() + in.off[i];
+      boff[i] = nb_;
+      nb_ += nact[i];
+      for (int b = 0; b < nact[i]; ++b) {
+        const int j = nj[b];
+        if (w.stamp[j] == w.epoch) continue;
+        w.stamp[j] = w.epoch;
+        seen.push_back(j);
+        const int tc = j / MB;
+        if (w.count[tc]++ == 0) ck.to.push_back({tc, 0, 0});
+      }
+    }
+    ck.ld = round_up(nb_, W) + W;
+    while (ck.ld * int64_t(sizeof(T)) % 512 == 0) ck.ld += W;
+    std::sort(ck.to.begin(), ck.to.end());
+    int at = 0;
+    for (auto& e : ck.to) {
+      e[1] = at;
+      e[2] = w.count[e[0]];
+      w.count[e[0]] = at;
+      at += e[2];
+    }
+    ck.atoms.resize(seen.size());
+    for (int j : seen) {
+      const int k = w.count[j / MB]++;
+      w.slot[j] = k;
+      ck.atoms[k] = j;
+    }
+    for (auto& e : ck.to) w.count[e[0]] = 0;
+    for (int i = ck.i0; i < ck.i1; ++i) {
+      const int32_t* nj = nbr.data() + in.off[i];
+      int32_t* s = bslot.data() + in.off[i];
+      for (int b = 0; b < nact[i]; ++b) s[b] = w.slot[nj[b]];
+    }
+  }
+
+  // the gradient of the messages of a chunk's atoms, gathered from the halo rows of every chunk that has them
+  void gather_messages(Work& w, int c, const T* hal) const {
+    const Chunk& ck = chunks[c];
+    std::memset(w.gI.data(), 0, sizeof(T) * size_t(ck.i1 - ck.i0) * hstride);
+    for (const auto& e : from[c]) {
+      const Chunk& src = chunks[e[0]];
+      for (int s = e[1]; s < e[1] + e[2]; ++s) {
+        T* d = w.gI.data() + size_t(src.atoms[s] - ck.i0) * hstride;
+        const T* h = hal + (src.halo + s) * hstride;
+        for (size_t k = 0; k < hstride; k += W) inc<V>(d + k, ld<V>(h + k));
+      }
+    }
+  }
+  // atom k's dE/dA of layer t from its message's gradient (of layer t+1) and its features': into gA
+  void back_atom(Work& w, const Input& in, int t, int k, const T* gI, T* gA) const {
+    const Layer &Ly = lay[t], &Ln = lay[t + 1];
+    const T* A = Abuf[t].data() + size_t(k) * Ly.asz;
+    T *gP = w.gP.data(), *P = w.P.data();
+    reduce_bwd(t + 1, gI, w.cat.data());
     for (size_t bi = 0; bi < Ly.B.size(); ++bi) {
       const Block& K = Ly.B[bi];
       std::memset(gP, 0, sizeof(T) * size_t(K.nrows) * K.Cp);
       const T* gf = gfeat[t].data() + size_t(k) * Ly.gsz + K.goff;
       for (size_t f = 0; f < K.frows.size(); ++f) {
         T* d = gP + size_t(K.frows[f]) * K.Cp;
-        const T* s = gf + f * K.Cp;
-        for (int q = 0; q < K.NV; ++q) st(d + q * W, ld(d + q * W) + ld(s + q * W));
+        for (int q = 0; q < K.Cp; q += HN) inc<H>(d + q, ld<H>(gf + f * K.Cp + q));
       }
-      reduce_bwd(t + 1, int(bi), gI, gP);
-      std::memcpy(P, Abuf[t].data() + size_t(k) * Ly.asz + K.aoff, sizeof(T) * size_t(K.nbase) * K.Cp);
+      reduce_get(t + 1, int(bi), w.cat.data(), gP);
+      std::memcpy(P, A + K.aoff, sizeof(T) * size_t(K.nbase) * K.Cp);
       products_forward(K, P);
       products_backward(K, P, gP);
-      if (t >= 1)
-        std::memcpy(gAbuf[t].data() + size_t(k) * Ly.asz, gP, sizeof(T) * size_t(K.nbase) * K.Cp);
-      else if (gate)
-        std::memcpy(w.gA0.data() + K.aoff, gP, sizeof(T) * size_t(K.nbase) * K.Cp);
-      else
-        layer0_dG(K, w, in.mu[k], gP);
+      std::memcpy(gA + K.aoff, gP, sizeof(T) * size_t(K.nbase) * K.Cp);
     }
-    if (gate) {
-      T* gA = t >= 1 ? gAbuf[t].data() + size_t(k) * Ly.asz : w.gA0.data();
-      gate_back(t, fgate[size_t(t) * in.n + k], Abuf[t].data() + size_t(k) * Ly.asz, gA, w.gf0);
-      if (t == 0)
-        for (const Block& K : Ly.B) layer0_dG(K, w, in.mu[k], gA + K.aoff);
+    if (gate) gate_back(t, fgate[size_t(t) * in.n + k], A, gA, t == 0 ? double(gI[size_t(Ln.nI) * Ln.B[0].Cp]) : 0.0);
+  }
+  // atom i's message to layer t+1 from its bond sums A of layer t
+  void message(Work& w, int t, int i, const T* A) {
+    const Layer &Ly = lay[t], &Ln = lay[t + 1];
+    const size_t isz = size_t(Ln.nI) * Ln.B[0].Cp;
+    T* I = Ibuf[t + 1].data() + size_t(i) * isz;
+    std::memset(I, 0, sizeof(T) * isz);
+    for (size_t bi = 0; bi < Ly.B.size(); ++bi) {
+      const Block& K = Ly.B[bi];
+      std::memcpy(w.P.data(), A + K.aoff, sizeof(T) * size_t(K.nbase) * K.Cp);
+      products_forward(K, w.P.data());
+      reduce_put(t + 1, int(bi), w.P.data(), w.cat.data());
     }
-    if (t == 0) layer0_bonds(w, blk, nbs, nbond);
-    finish_bonds(w, in, k, blk, nbs, nbond, bonds);
+    reduce_fwd(t + 1, w.cat.data(), I);
+  }
+
+  // f(c) for every chunk c, called by every thread of the team: its own share first (the same in every stage: the
+  // data stay in its caches), then what is left of the others'
+  template <typename F> void each_chunk(int stage, int tid, int nthreads, int nchunk, F&& f) {
+    for (int k = 0; k < nthreads; ++k) {
+      const int t = (tid + k) % nthreads, end = int(int64_t(nchunk) * (t + 1) / nthreads);
+      std::atomic<int>& next = taken[(size_t(stage) * nthreads + t) * 16];
+      for (int c; next.load(std::memory_order_relaxed) < end && (c = next.fetch_add(1)) < end;) f(c);
+    }
   }
 
   // mode 0: everything. Split for an external readout: mode 1 stops after the features (xio, float [n][F]),
@@ -2229,21 +2370,25 @@ template <typename T> struct Engine {
 #endif
     }
     nthreads = std::max(1, std::min(nthreads, (n + 7) / 8));     // at least 8 atoms per thread
-    // readout blocks: a whole number of register blocks, enough blocks for every thread
-    // (above 48 rows at least eight each, for the dynamic schedule)
+    // chunks of atoms, the unit of the schedule and of the readout: a whole number of register blocks, enough
+    // chunks for every thread (above 48 rows at least eight each, for the dynamic schedule)
     MB = int(std::min<int64_t>(mb_max, round_up((n + nthreads - 1) / nthreads, MR)));
     MB = std::max({std::min<int>(MB, 48), std::min<int>(MB, int(round_up(n / (8 * nthreads), MR))), MR});
+    const int per = (n + MB * nthreads - 1) / (MB * nthreads);    // chunks per thread: equal shares
+    MB = int(round_up((n + per * nthreads - 1) / (per * nthreads), MR));
+    const int nchunk = (n + MB - 1) / MB;
     if (!resume) {
+      hstride = 0;
+      for (int t = 1; t < L; ++t) hstride = std::max(hstride, size_t(lay[t].nI) * lay[t].B[0].Cp + 1);
+      hstride = size_t(round_up(int64_t(hstride), W));
       prepare(n, n_cand, nthreads);
       build_pairs(in);
       int maxdeg = 0;
       for (int i = 0; i < n; ++i) maxdeg = std::max<int>(maxdeg, int(in.off[i + 1] - in.off[i]));
-      for (int t = 0; t < nthreads; ++t) prepare_work(work[t], maxdeg);
+      for (int t = 0; t < nthreads; ++t) prepare_work(work[t], n, nchunk, maxdeg);
+      chunks.resize(nchunk);
+      from.resize(nchunk);
     }
-    const double rc2 = rcut * rcut;
-    const int nblocks = (n + MB - 1) / MB;
-    const int chunk = std::max(1, std::min(32, n / (4 * nthreads)));    // atoms per piece of the schedule
-    double vir[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     std::string err;
     double clk[6];
     auto now = []() {
@@ -2256,134 +2401,105 @@ template <typename T> struct Engine {
     clk[0] = now();
     if (resume) clk[1] = clk[2] = clk[0];
     else {
-      // FILTER: the candidates inside rcut, ZBL (nothing here can throw)
 #pragma omp parallel for num_threads(nthreads) schedule(static)
-      for (int i = 0; i < n; ++i) {
-        const int64_t o0 = in.off[i], o1 = in.off[i + 1];
-        int32_t* bonds = act.data() + o0;
-        int nbond = 0;
-        double ez = 0.0;
-        for (int64_t c = o0; c < o1; ++c) {
-          const int j = in.cj[c];
-          const double* sh = in.csh + 3 * c;
-          const double vx = in.pos[3 * j] - in.pos[3 * i] + sh[0];
-          const double vy = in.pos[3 * j + 1] - in.pos[3 * i + 1] + sh[1];
-          const double vz = in.pos[3 * j + 2] - in.pos[3 * i + 2] + sh[2];
-          const double r2 = vx * vx + vy * vy + vz * vz;
-          if (!(r2 < rc2)) continue;
-          if (!vc_rc2.empty() && !(r2 < vc_rc2[size_t(in.mu[i]) * S + in.mu[j]])) continue;
-          bonds[nbond++] = int32_t(c);
-          T* dv = dvec.data() + 3 * c;
-          dv[0] = dv[1] = dv[2] = T(0);
-          if (zbl) {
-            const int mi = in.mu[i], mj = in.mu[j];
-            const double rmax = std::min(zbl_factor * (zbl_rcov[mi] + zbl_rcov[mj]), rcut);
-            const double r = std::max(std::sqrt(r2), 1e-8);
-            if (r < rmax) {
-              double e, de;
-              repulsion(r, zbl_z[mi], zbl_z[mj], rmax, &e, &de);
-              ez += 0.5 * e;
-              dv[0] = T(0.5 * de * vx / r);
-              dv[1] = T(0.5 * de * vy / r);
-              dv[2] = T(0.5 * de * vz / r);
-            }
-          }
-        }
-        nact[i] = nbond;
-        eat[i] = ez;
-        if (core) {
-          const double u = std::min(std::max(ez / zc, 0.0), 1.0), v = 1.0 - u;
-          core_c[i] = 1.0 - u * u * u * (10.0 - 15.0 * u + 6.0 * u * u);
-          core_dc[i] = -30.0 * u * u * v * v / zc;
+      for (int c = 0; c < nchunk; ++c) {
+        try {
+#ifdef _OPENMP
+          Work& w = work[omp_get_thread_num()];
+#else
+          Work& w = work[0];
+#endif
+          Chunk& ck = chunks[c];
+          ck.i0 = c * MB;
+          ck.i1 = std::min(n, ck.i0 + MB);
+          for (int i = ck.i0; i < ck.i1; ++i) filter_atom(w, in, i);
+          chunk_halo(w, in, ck);
+        } catch (const std::exception& e) {
+#pragma omp critical
+          err = e.what();
         }
       }
-      // every atom's geometry block (outside OpenMP: an allocation failure must reach the caller)
-      goff[0] = 0;
-      for (int i = 0; i < n; ++i) goff[i + 1] = goff[i] + int64_t(geo_block(int(round_up(nact[i], W))));
-      geo.reserve(size_t(std::max<int64_t>(goff[n], 1)));
+      if (!err.empty()) throw std::runtime_error(err);
+      // where each chunk's rows start (outside OpenMP: an allocation failure must reach the caller)
+      int64_t g = 0, h = 0;
+      for (auto& f : from) f.clear();
+      for (int c = 0; c < nchunk; ++c) {
+        Chunk& ck = chunks[c];
+        ck.geo = g;
+        ck.halo = h;
+        g += geo_rows() * ck.ld;
+        h += int64_t(ck.atoms.size());
+        for (const auto& e : ck.to) from[e[0]].push_back({c, e[1], e[2]});
+      }
+      geo.reserve(size_t(std::max<int64_t>(g, 1)));
+      for (int k = 0; k < (L > 2 ? 2 : 1); ++k) hal[k].reserve(size_t(std::max<int64_t>(h, 1)) * hstride);
     }
+    // the halo rows of layer t: two sets where a stage reads one layer's and writes another's
+    auto halo_of = [&](int t) { return hal[L > 2 ? t & 1 : 0].data(); };
+    std::vector<double> virs(size_t(nthreads) * 16, 0.0);        // per thread, on cache lines of its own
+    taken = std::vector<std::atomic<int>>(size_t(2 * L) * nthreads * 16);
+    for (int k = 0; k < 2 * L * nthreads; ++k) taken[size_t(k) * 16] = int(int64_t(nchunk) * (k % nthreads) / nthreads);
 #pragma omp parallel num_threads(nthreads)
     {
 #ifdef _OPENMP
-      Work& w = work[omp_get_thread_num()];
-      const bool t0 = omp_get_thread_num() == 0;
+      const int tid = omp_get_thread_num();
 #else
-      Work& w = work[0];
-      const bool t0 = true;
+      const int tid = 0;
 #endif
+      Work& w = work[tid];
+      const bool t0 = tid == 0;
       try {
         if (!resume) {
           // PRE: geometry; layer 0 and the first message
-#pragma omp for schedule(dynamic, chunk)
-          for (int i = 0; i < n; ++i) {
-            const int nbond = nact[i];
-            const int32_t* bonds = act.data() + in.off[i];
-            T* blk = geo.data() + goff[i];
-            bond_block(in, i, nbond, bonds, blk);
-            const Layer& L0 = lay[0];
-            const Layer& L1 = lay[1];
-            const int nbs = int(round_up(nbond, W));
-            species_map(w, in, nbond, bonds);
-            T* A = Abuf[0].data() + size_t(i) * L0.asz;
-            layer0_density(w, blk, nbs, nbond, in.mu[i], A);
-            if (gate) fgate[i] = gate_apply(0, A);
-            T* I = Ibuf[1].data() + size_t(i) * L1.nI * L1.B[0].Cp;
-            std::memset(I, 0, sizeof(T) * size_t(L1.nI) * L1.B[0].Cp);
-            for (size_t bi = 0; bi < L0.B.size(); ++bi) {
-              const Block& K = L0.B[bi];
-              std::memcpy(w.P.data(), A + K.aoff, sizeof(T) * size_t(K.nbase) * K.Cp);
-              products_forward(K, w.P.data());
-              reduce_add(1, int(bi), w.P.data(), I);
+          each_chunk(0, tid, nthreads, nchunk, [&](int c) {
+            const Chunk& ck = chunks[c];
+            T* blk = geo.data() + ck.geo;
+            chunk_geometry(in, ck, blk);
+            for (int i = ck.i0; i < ck.i1; ++i) {
+              T* A = Abuf[0].data() + size_t(i) * lay[0].asz;
+              layer0_density(w, in, i, blk + boff[i], ck.ld, A);
+              if (gate) fgate[i] = gate_apply(0, A);
+              message(w, 0, i, A);
             }
-          }
+          });
+#pragma omp barrier
           if (t0) clk[1] = now();
           // MID: layers 1 .. L-2
           for (int t = 1; t < L - 1; ++t) {
-            const Layer& Ly = lay[t];
-            const Layer& Ln = lay[t + 1];
-            const Block& K = Ly.B[0];
-#pragma omp for schedule(dynamic, chunk)
-            for (int i = 0; i < n; ++i) {
-              const int nbond = nact[i];
-              const int32_t* bonds = act.data() + in.off[i];
-              T* A = Abuf[t].data() + size_t(i) * Ly.asz;
-              density(Ly, w, in, i, geo.data() + goff[i], int(round_up(nbond, W)), nbond, bonds, Ibuf[t].data(), A);
-              if (gate) fgate[size_t(t) * n + i] = gate_apply(t, A);
-              std::memcpy(w.P.data(), A, sizeof(T) * size_t(K.nbase) * K.Cp);
-              products_forward(K, w.P.data());
-              T* I = Ibuf[t + 1].data() + size_t(i) * Ln.nI * Ln.B[0].Cp;
-              std::memset(I, 0, sizeof(T) * size_t(Ln.nI) * Ln.B[0].Cp);
-              reduce_add(t + 1, 0, w.P.data(), I);
-            }
+            each_chunk(t, tid, nthreads, nchunk, [&](int c) {
+              const Chunk& ck = chunks[c];
+              for (int i = ck.i0; i < ck.i1; ++i) {
+                T* A = Abuf[t].data() + size_t(i) * lay[t].asz;
+                density(lay[t], w, in, i, geo.data() + ck.geo + boff[i], ck.ld, Ibuf[t].data(), A);
+                if (gate) fgate[size_t(t) * n + i] = gate_apply(t, A);
+                message(w, t, i, A);
+              }
+            });
+#pragma omp barrier
           }
           if (t0) clk[2] = now();
         }
-        // LAST: the last layer, the features, the readout, the last layer's gradient. mode 3 (prepare)
-        // stops here: it leaves the same act/nact/geo/dvec/Abuf/Ibuf state as mode 1, for an external
-        // features+readout (e.g. on the GPU) to produce hs/gx for a later mode 2 (finish) call -- without
-        // paying for this block twice, once in features() and again in finish(), as mode 1 then mode 2 do.
+        // LAST: the last layer, the features, the readout, back through the last layer's bonds
+        // mode 3 (prepare) stops before it: finish() computes the last layer anyway
         if (mode != 3) {
         const int tl = L - 1;
         const Layer& LL = lay[tl];
-#pragma omp for schedule(dynamic, 1)
-        for (int blk_i = 0; blk_i < nblocks; ++blk_i) {
-          const int i0 = blk_i * MB, m = std::min(MB, n - i0);
-          const int Mp = int(round_up(m, MR));
+        each_chunk(L - 1, tid, nthreads, nchunk, [&](int c) {
+          const Chunk& ck = chunks[c];
+          const int i0 = ck.i0, m = ck.i1 - i0;
+          T* blk = geo.data() + ck.geo;
           T* x = w.x.data();
           T* P = w.P.data();
-          std::memset(x, 0, sizeof(T) * size_t(Mp) * F_ld);
+          const size_t pbs = size_t(gram.bis.nrows) * gram.bis.Cp;
           for (int r = 0; r < m; ++r) {
             const int i = i0 + r;
-            const int nbond = nact[i];
-            const int32_t* bonds = act.data() + in.off[i];
-            const T* blk = geo.data() + goff[i];
-            const int nbs = int(round_up(nbond, W));
             T* A = w.blockA.data() + size_t(r) * LL.asz;
             T* xr = x + size_t(r) * F_ld;
-            density(LL, w, in, i, blk, nbs, nbond, bonds, Ibuf[tl].data(), A);
+            density(LL, w, in, i, blk + boff[i], ck.ld, Ibuf[tl].data(), A);
             if (gate) fgate[size_t(tl) * n + i] = gate_apply(tl, A);
-            gram_forward(LL.B[0], w, A, xr);
-            for (int t = 0; t < tl; ++t)
+            gram_forward(LL.B[0], w, A, w.Pg.data() + r * gram.psz, w.Pb.data() + r * pbs, xr);
+            for (int k = F; k < F_ld; ++k) xr[k] = T(0);
+            for (int t = 0; t < tl && !resume; ++t)
               for (const Block& K : lay[t].B) {
                 std::memcpy(P, Abuf[t].data() + size_t(i) * lay[t].asz + K.aoff, sizeof(T) * size_t(K.nbase) * K.Cp);
                 products_forward(K, P);
@@ -2394,16 +2510,16 @@ template <typename T> struct Engine {
             for (int r = 0; r < m; ++r) {
               T* xr = x + size_t(r) * F_ld;
               T* dxr = w.dx.data() + size_t(r) * F_ld;
-              for (int c = 0; c < F; ++c) {
-                const T v = (xr[c] - fmean[c]) / fstd[c], u = v / T(tau), q = T(1) + u * u, s = T(1) / std::sqrt(q);
-                xr[c] = v * s;
-                dxr[c] = s / q / fstd[c];
+              for (int k = 0; k < F; ++k) {
+                const T v = (xr[k] - fmean[k]) / fstd[k], u = v / T(tau), q = T(1) + u * u, s = T(1) / std::sqrt(q);
+                xr[k] = v * s;
+                dxr[k] = s / q / fstd[k];
               }
             }
           if (mode == 1) {
             for (int r = 0; r < m; ++r)
-              for (int c = 0; c < F; ++c) xio[size_t(i0 + r) * F + c] = float(x[size_t(r) * F_ld + c]);
-            continue;
+              for (int k = 0; k < F; ++k) xio[size_t(i0 + r) * F + k] = float(x[size_t(r) * F_ld + k]);
+            return;
           }
           double eb[512], hs[512];
           if (resume) {
@@ -2413,14 +2529,15 @@ template <typename T> struct Engine {
               eb[r] = hs[r] * scale + e0[in.mu[i]];
               T* g = w.gx.data() + size_t(r) * mlp[0].nin_p;
               const T cwi = T(core ? core_c[i] : 1.0);
-              for (int c = 0; c < F; ++c) g[c] = T(gx_in[size_t(i) * F + c]) * cwi;
-              for (int c = F; c < mlp[0].nin_p; ++c) g[c] = T(0);
+              for (int k = 0; k < F; ++k) g[k] = T(gx_in[size_t(i) * F + k]) * cwi;
             }
           } else {
             const double tr = t0 ? now() : 0.0;
-            readout(w, m, Mp, in.mu + i0, eb, core ? core_c.data() + i0 : nullptr, hs);
+            readout(w, m, in.mu + i0, eb, core ? core_c.data() + i0 : nullptr, hs);
             if (t0) timers[5] += now() - tr;
           }
+          T* halo = halo_of(tl) + ck.halo * hstride;
+          std::memset(halo, 0, sizeof(T) * ck.atoms.size() * hstride);
           for (int r = 0; r < m; ++r) {
             const int i = i0 + r;
             const double el = core ? hs[r] * scale : 0.0;      // the learned energy, which the core switch scales
@@ -2428,8 +2545,8 @@ template <typename T> struct Engine {
             eat[i] += eb[r];
             T* gx = w.gx.data() + size_t(r) * mlp[0].nin_p;
             if (squash)
-              for (int c = 0; c < F; ++c) gx[c] *= w.dx[size_t(r) * F_ld + c];
-            if (core) {                              // the ZBL energy of the atom also scales the learned one
+              for (int k = 0; k < F; ++k) gx[k] *= w.dx[size_t(r) * F_ld + k];
+            if (core && core_dc[i] != 0.0) {         // the ZBL energy of the atom also scales the learned one
               const T wz = T(1.0 + el * core_dc[i]);
               for (int b = 0; b < nact[i]; ++b) {
                 T* dv = dvec.data() + 3 * size_t(act[in.off[i] + b]);
@@ -2445,18 +2562,37 @@ template <typename T> struct Engine {
                 for (size_t f = 0; f < K.frows.size(); ++f)
                   std::memcpy(gf + f * K.Cp, gx + K.foff + f * K.C, sizeof(T) * K.C);
               }
-            const T* A = w.blockA.data() + size_t(r) * LL.asz;
-            gram_back(LL.B[0], w, A, gx, gAbuf[tl].data() + size_t(i) * LL.asz);
-            if (gate) gate_back(tl, fgate[size_t(tl) * n + i], A, gAbuf[tl].data() + size_t(i) * LL.asz, 0.0);
+            T* gA = w.gAt.data();
+            gram_back(LL.B[0], w, w.Pg.data() + r * gram.psz, w.Pb.data() + r * pbs, gx, gA);
+            if (gate) gate_back(tl, fgate[size_t(tl) * n + i], w.blockA.data() + size_t(r) * LL.asz, gA, 0.0);
+            density_back(LL, w, in, i, blk + boff[i], ck.ld, Ibuf[tl].data(), gA, halo);
           }
-        }
+        });
         }  // mode != 3
+#pragma omp barrier
         if (t0) clk[3] = now();
         if (mode != 1 && mode != 3) {
-          // BACK: layers L-2 .. 0
+          // BACK: layers L-2 .. 0, each through its products, then its bonds
           for (int t = L - 2; t >= 0; --t) {
-#pragma omp for schedule(dynamic, chunk)
-            for (int k = 0; k < n; ++k) back_atom(w, in, t, k, nact[k], act.data() + in.off[k]);
+            each_chunk(L + (L - 2 - t), tid, nthreads, nchunk, [&](int c) {
+              const Chunk& ck = chunks[c];
+              T* blk = geo.data() + ck.geo;
+              gather_messages(w, c, halo_of(t + 1));
+              T* halo = t ? halo_of(t) + ck.halo * hstride : nullptr;
+              if (t) std::memset(halo, 0, sizeof(T) * ck.atoms.size() * hstride);
+              T* gA = t ? w.gAt.data() : w.gA0.data();
+              for (int k = ck.i0; k < ck.i1; ++k) {
+                if (nact[k] == 0) continue;          // no bonds: no forces
+                back_atom(w, in, t, k, w.gI.data() + size_t(k - ck.i0) * hstride, gA);
+                if (t) {
+                  density_back(lay[t], w, in, k, blk + boff[k], ck.ld, Ibuf[t].data(), gA, halo);
+                } else {
+                  layer0_dG(w, in, k, gA);
+                  finish_bonds(w, in, k, blk + boff[k], ck.ld);
+                }
+              }
+            });
+#pragma omp barrier
           }
           if (t0) clk[4] = now();
           // FORCE: dE/d(bond) of the atom's bonds minus that of their reverses; virial
@@ -2464,10 +2600,10 @@ template <typename T> struct Engine {
 #pragma omp for schedule(static)
           for (int k = 0; k < n; ++k) {
             const int nbond = nact[k];
-            const int32_t* bonds = act.data() + in.off[k];
+            const int32_t *bonds = act.data() + in.off[k], *nj = nbr.data() + in.off[k];
             double fx = 0, fy = 0, fz = 0;
             for (int b = 0; b < nbond; ++b) {
-              const int c = bonds[b], j = in.cj[c];
+              const int c = bonds[b], j = nj[b];
               const T* d = dvec.data() + 3 * size_t(c);
               const T* dr = dvec.data() + 3 * size_t(in.rev[c]);
               fx += double(d[0]) - double(dr[0]);
@@ -2483,8 +2619,7 @@ template <typename T> struct Engine {
             forces[3 * k + 1] = fy;
             forces[3 * k + 2] = fz;
           }
-#pragma omp critical
-          for (int a = 0; a < 9; ++a) vir[a] += lv[a];
+          for (int a = 0; a < 9; ++a) virs[size_t(tid) * 16 + a] = lv[a];
         }
       } catch (const std::exception& e) {
 #pragma omp critical
@@ -2495,12 +2630,14 @@ template <typename T> struct Engine {
     if (mode == 1 || mode == 3) return 0;
     clk[5] = now();
     for (int k = 0; k < 5; ++k) timers[k] += clk[k + 1] - clk[k];
-    double E = 0.0;
+    double E = 0.0, vir[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     int64_t nbt = 0;
     for (int i = 0; i < n; ++i) {
       E += eat[i];
       nbt += nact[i];
     }
+    for (int t = 0; t < nthreads; ++t)
+      for (int a = 0; a < 9; ++a) vir[a] += virs[size_t(t) * 16 + a];
     *energy = E;
     *nbonds = nbt;
     if (e_atoms) std::memcpy(e_atoms, eat.data(), sizeof(double) * n);
@@ -2598,10 +2735,7 @@ int vv_features_f64(void* h, int n, const double* pos, const int32_t* mu, const 
   return split<double>(h, 1, n, pos, mu, off, cj, csh, rev, x, nullptr, nullptr, &e, nullptr, nullptr, v, &nb, nthreads,
                        err, len);
 }
-// Like features(), but stops before the last layer instead of after it: it leaves the same
-// act/nact/geo/dvec/Abuf/Ibuf state as features(), for an external features+readout (e.g. on the GPU)
-// to supply hs/gx to finish() without cpu_engine paying for the last layer's forward twice -- once in
-// features(), again in finish() -- as the features()+finish() split does today.
+// features() without x and the last layer, for an external readout; finish() computes that layer anyway
 int vv_prepare_f32(void* h, int n, const double* pos, const int32_t* mu, const int64_t* off, const int32_t* cj,
                    const double* csh, const int32_t* rev, int nthreads, char* err, int len) {
   double e, v[9];
@@ -2633,6 +2767,17 @@ void vv_timers_f32(void* h, double* out) {
 }
 void vv_timers_f64(void* h, double* out) {
   std::memcpy(out, static_cast<Handle<double>*>(h)->eng.timers, 6 * sizeof(double));
+}
+// rev[c]: the pair (j, i, -S) of every pair c = (i, j, S), or -1; those of atom i are off[i] .. off[i + 1]
+void vv_reverse_pairs(int n, const int64_t* off, const int32_t* j, const int32_t* S, int64_t* rev) {
+  std::fill(rev, rev + off[n], -1);
+  for (int i = 0; i < n; ++i)
+    for (int64_t c = off[i]; c < off[i + 1]; ++c)
+      for (int64_t k = off[j[c]]; rev[c] < 0 && k < off[j[c] + 1]; ++k)
+        if (j[k] == i && S[3 * k] == -S[3 * c] && S[3 * k + 1] == -S[3 * c + 1] && S[3 * k + 2] == -S[3 * c + 2]) {
+          rev[c] = k;
+          rev[k] = c;
+        }
 }
 int vv_max_threads() {
 #ifdef _OPENMP

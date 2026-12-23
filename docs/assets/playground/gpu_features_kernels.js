@@ -1,14 +1,9 @@
-// WebGPU compute kernels for the forward feature pipeline's layer-0 half: per-bond geometry, the
-// per-structure radial FiLM table (build_pair, incl. the always-on back-flow projection), and
-// layer-0 density (layer0_G + layer0_block). Ports csrc/cpu_engine.cpp's geometry_lanes/bond_block
-// (~1142-1242), build_pair (~923-960) and layer0_G/layer0_block (~1296-1351). Consumes the flat
-// arrays IlmlipGpu.parseFeatureModel() produces (docs/assets/playground/gpu_features.js) -- read
-// that file's header comment for what every field means; this file does not repeat it.
+// WebGPU compute kernels for the forward feature pipeline, ported from ilmlip/csrc/cpu_engine.cpp:
+// geometry, the radial tables of build_pair, layer-0 density, products, gate, the message layer and
+// the Gram + bispectrum assembly into x. Consumes the arrays of IlmlipGpu.parseFeatureModel()
+// (gpu_features.js, whose header says what every field means). worker.js drives it.
 //
-// Does NOT touch worker.js/gpu.js (another agent wires the full pipeline together) and does not
-// implement message passing, products, gate, Gram/bispectrum or readout (owned by a different
-// agent, layer 1 onward). This file only produces the two buffers that are this module's contract
-// with that other work:
+// The buffers of the first three kernels:
 //
 //   1. Per-bond geometry (`computeBondGeometry`): one row per CSR candidate, AoS (easiest for a
 //      GPU thread-per-bond to write, unlike the CPU's column-major SIMD-lane blocks), row stride
@@ -17,11 +12,8 @@
 //        [1..3]   ux,uy,uz  -- unit bond vector (scale-invariant: a positive rescale changes only
 //                   length, never direction, so this is identical with or without volume cutoff)
 //        [4..4+nb)        g_1..g_nb  -- Chebyshev radial channels (envelope included), evaluated at
-//                   the volume-cutoff-RESCALED r when vc is active (CPU: bond_vectors() prescales
-//                   the bond vector by vcScale before geometry_lanes(), then divides the stored r
-//                   back down by the same factor afterwards -- direction is unaffected by a positive
-//                   scalar rescale, so this is equivalent to computing g at r*vcScale directly, which
-//                   is what this kernel does, without ever materialising a rescaled vector)
+//                   the volume-cutoff-RESCALED r when vc is active (the CPU prescales
+//                   the bond vector by vcScale instead; the same g, without a rescaled vector)
 //        [4+nb..4+nb+nLm)  Y_0..Y_{nLm-1} -- real solid harmonics of the (unscaled-direction) bond
 //      Candidates that fail the filter (r^2 >= rcut^2, or, if vc, r^2 >= vcRc2[mu_i*S+mu_j] -- note
 //      this is an ADDITIONAL, tighter, species-pair-specific cutoff on top of rcut, not a replacement
@@ -53,12 +45,8 @@
 //      Y_lm(bond)*g_q(bond). `aOff` (own cumulative offsets, NOT the CPU's Cp-padded `blockFoff`-like
 //      `aoff`) is returned alongside `aTotal` by `create()` for a caller to slice per block.
 //
-// Also covers the rest of the forward feature pipeline (layer 1 onward): gate, products (generic,
-// reused for layer 0's blocks and for the bispectrum's own block), the single message-passing layer
-// (density + back-flow, L=2 in both shipped models so this is layer t=1, also the LAST layer), and
-// the final Gram + bispectrum feature assembly into `x`. Ports csrc/cpu_engine.cpp's gate_apply
-// (~1444-1450), products_forward (~964-980), the message-layer body of density() (~1497-1540, incl.
-// back-flow) and gram_forward (~1985-2008).
+// The kernels from the gate on port gate_apply, products_forward, density() of the message layer
+// (with back-flow) and gram_forward.
 //
 // Scope/assumption, stated once here instead of at every call site: L=2 (one message layer, which
 // is also the last layer) for both shipped models (OAM-XS-omat.bin, OAM-S-omat.bin). `msgLayerIndex`
@@ -220,7 +208,7 @@ ${wgslHarmonics(model, nLm)}
   // WGSL for build_pair: one thread per ordered species pair (a, b); Fl[l][q,c] kept as a flat
   // per-thread scratch (tot*nb f32, tot = chanOff[lmax]+chan[lmax], small: <= a few hundred in both
   // shipped models) indexed flOff[l] + q*chan[l] + c, flOff[l] = chanOff[l]*nb (own layout, internal
-  // to this kernel only -- `tab`'s layout is the cross-agent contract, not this scratch's).
+  // to this kernel; `tab`'s layout is what the other kernels read).
   function buildPairWGSL(model) {
     const {S, nb, lmax, chan, chanOff, tot, nbf, Cm, psz, layer0BlockPC, msgPC, bC} = model;
     const flOff = []; { let o = 0; for (let l = 0; l <= lmax; l++) { flOff.push(o); o += nb * chan[l]; } }
@@ -311,10 +299,10 @@ ${bf}
 `;
   }
 
-  // WGSL for layer0_G + layer0_block: one thread per atom. G (per-neighbour-species density, summed
+  // WGSL for the layer-0 density: one thread per atom. G (per-neighbour-species density, summed
   // over ALL S species rather than just the ones actually present as a neighbour -- bonds to an
   // absent species simply never add to its slot, leaving it zero, which is numerically identical to
-  // the CPU's compacted w.slist and lets a GPU thread skip building that per-atom compacted list)
+  // the CPU, which keeps only the species present, and lets a GPU thread skip building that per-atom compacted list)
   // lives in private (thread-local) memory: S*nLm*nb f32, fine for a correctness-first kernel, the
   // obvious place to shrink if this needs to get fast later (e.g. a species-presence bitmask skip).
   function layer0WGSL(model) {

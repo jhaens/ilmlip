@@ -226,6 +226,22 @@ def test_out_of_memory_leaves_the_lists_to_the_host(monkeypatch):
     assert "plan" not in calc._nl
 
 
+@pytest.mark.parametrize("background", [True, False])
+def test_the_builder_is_compiled_ahead_once_atoms_move(background):
+    m = tiny()
+    calc = JaxCalculator(from_torch(m, "float64"), kernels="xla", skin=1.0, neighbour_list="device",
+                         background_compile=background)
+    at = structures()["nacl"]
+    results(calc, at)
+    assert calc._pairs_bg is None and not calc._pairs          # a single point compiles no builder
+    at.positions[0] += [0.2, 0.0, 0.0]                         # past 0.1 of the skin, not yet a rebuild
+    results(calc, at)
+    assert (calc._pairs_bg is not None) == background and calc.n_device_builds == 0
+    at.positions[0] += [0.2, 0.0, 0.0]
+    assert close(results(calc, at), results(TorchCalculator(m, dtype="float64"), at))
+    assert calc.n_device_builds == 1 and len(calc._pairs) == 1
+
+
 def test_chunks_keep_host_lists():
     if "fused-reference" not in KERNELS:
         pytest.skip("cuequivariance-jax not usable")
@@ -245,7 +261,9 @@ def test_neighbour_list_option():
     jm = from_torch(tiny(), "float64")
     with pytest.raises(ValueError, match="neighbour_list"):
         JaxCalculator(jm, neighbour_list="gpu")
-    calc = JaxCalculator(jm, kernels="xla")
+    on_gpu = jm.device.platform == "gpu"
+    assert JaxCalculator(jm, kernels="xla").neighbour_list == ("device" if on_gpu else "host")
+    calc = JaxCalculator(jm, kernels="xla", neighbour_list="host")
     results(calc, structures()["nacl"])
     assert calc.neighbour_list == "host" and "plan" not in calc._nl
 

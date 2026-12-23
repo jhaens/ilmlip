@@ -129,20 +129,9 @@ async function guarded(p, what) {
   try { return await Promise.race([p, stuck]); } finally { clearTimeout(timer); }
 }
 
-// features on the GPU when available (see gpuFeaturesSetup()), else self.engine.features(inp)'s own
-// x. self.engine.prepare(inp) (vv_prepare_*, cpu_engine.cpp's split<T> mode 3) does the same
-// filter/geometry/message-passing setup finish() needs without also computing x and the last layer's
-// forward a first time -- finish() (mode 2) recomputes the last layer's forward anyway to get the
-// activations its backward pass needs, so that work does not need doing twice. This is the real
-// saving: prepare()+finish() is faster than features()+finish() (see docs/wasm/test_parity.mjs-style
-// bench_handoff numbers in commit history), independent of whether x itself came from the GPU.
-// Falls back to the CPU's own x via the full features() call when the GPU feature pipeline is
-// unavailable or fails, same as before. Using the GPU-computed x in place of the CPU one is still
-// correct forces-wise to the same precision-mismatch tolerance calibrate() already accepts for
-// GPU-vs-CPU energies/forces (relDiff <= 1e-3): finish()'s backward Jacobian is evaluated at
-// finish()'s own freshly-recomputed (CPU) x, so feeding the readout a slightly different (GPU) x
-// only shifts the linearisation point by that same small amount, and calibrate()'s existing check
-// disables the whole GPU path for good if that ever pushes the mismatch past tolerance.
+// features on the GPU when available (see gpuFeaturesSetup()), else from engine.features(inp). With the GPU's x,
+// engine.prepare(inp) does the setup finish() needs. finish() recomputes x on the CPU for its backward pass;
+// calibrate() checks that the two agree closely enough and disables the GPU path if not.
 async function gpuFeatures(inp) {
   if (gpu.feat.ok) {
     try {
@@ -431,11 +420,7 @@ async function exists(url) {
   try { const r = await fetch(url, {method: 'HEAD'}); return r.ok; } catch (e) { return false; }
 }
 
-// None of this needs Python, so it starts immediately and overlaps with Pyodide/ASE loading
-// below instead of running after it: on a cold load this used to be 9+ PY_FILES round trips,
-// up to 4 engine/model existence checks and a WebGPU adapter negotiation, all strictly serial
-// after Pyodide and ASE were already fully installed. They have no dependency on that chain, so
-// nothing but wall-clock habit put them after it.
+// None of this needs Python, so it runs alongside the Pyodide/ASE loading below.
 function startIndependentLoads(base) {
   const pyFiles = Promise.all(PY_FILES.map((f) => fetch(base + 'py/' + f).then((r) => {
     if (!r.ok) throw new Error('cannot fetch py/' + f);

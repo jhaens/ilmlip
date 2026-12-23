@@ -27,57 +27,72 @@ def edge_poly(paths, n_rad, n_y, n_node, n_out, u, group=1):
     return cue.SegmentedPolynomial(inputs, [vec(n_out)], operations)
 
 
-def message_poly(sources, n_rad, n_y, n_out, u, group=1, n_flow=0):
+def message_poly(sources, n_rad, n_y, n_out, u, group=1, n_flow=0, split=0):
     """edge_poly of two sources (paths, n_node) writing one output.  The back-flow (second source)
     takes the radial operand as its node: n_rad segments, the message's radial functions then the
     back-flow's, which is also n_node of the second.  group: as in edge_poly, the back-flow's paths are
     one operation over all G bonds.  n_flow: the Y factors of the back-flow are an operand of their own
-    (n_flow scalars per bond, after Y), and its paths index them."""
+    (n_flow scalars per bond, after Y), and its paths index them.  split: the radial operand is two
+    operands, its first `split` segments (the message's) and the others (the back-flow's)."""
     import cuequivariance as cue
     if len(sources) != 2:
         raise ValueError(f"message_poly takes two sources (message, back-flow), got {len(sources)}")
     (paths, n_node), (flow, _) = sources
     vec = lambda n: cue.SegmentedOperand([(u,)] * n)
     sca = lambda n: cue.SegmentedOperand([()] * n)
-    first = 3 if n_flow else 2
+    n_a, n_b = (split, n_rad - split) if split else (n_rad, n_rad)
+    rads = 2 if split else 1
+    first = rads + (2 if n_flow else 1)
     out, m = first + group, n_flow or n_y
     operations = []
     for g in range(group):
         d = cue.SegmentedTensorProduct.from_subscripts("u,,u,u")
-        for op, n in ((0, group * n_rad), (2, n_node), (3, n_out)):
+        for op, n in ((0, group * n_a), (2, n_node), (3, n_out)):
             for _ in range(n):
                 d.add_segment(op, (u,))
         for _ in range(group * n_y):
             d.add_segment(1, ())
         for l, lm, r, o, c in paths:
-            d.add_path(g * n_rad + l, g * n_y + lm, r, o, c=c)
-        operations.append(([0, 1, first + g, out], d))
+            d.add_path(g * n_a + l, g * n_y + lm, r, o, c=c)
+        operations.append(([0, rads, first + g, out], d))
     d = cue.SegmentedTensorProduct.from_subscripts("u,,u,u")
-    for op, n in ((0, group * n_rad), (2, group * n_rad), (3, n_out)):
+    for op, n in ((0, group * n_a), (2, group * n_b), (3, n_out)):
         for _ in range(n):
             d.add_segment(op, (u,))
     for _ in range(group * m):
         d.add_segment(1, ())
     for g in range(group):
         for l, lm, r, o, c in flow:
-            d.add_path(g * n_rad + l, g * m + lm, g * n_rad + r, o, c=c)
-    operations.append(([0, 2 if n_flow else 1, 0, out], d))
-    inputs = [vec(group * n_rad), sca(group * n_y)] + ([sca(group * n_flow)] if n_flow else []) + [vec(n_node)] * group
+            d.add_path(g * n_a + l, g * m + lm, g * n_b + r - split, o, c=c)
+    operations.append(([0, rads + 1 if n_flow else rads, rads - 1, out], d))
+    inputs = [vec(group * n_a)] + ([vec(group * n_b)] if split else []) + [sca(group * n_y)]
+    inputs += ([sca(group * n_flow)] if n_flow else []) + [vec(n_node)] * group
     return cue.SegmentedPolynomial(inputs, [vec(n_out)], operations)
 
 
-def radial_poly(paths, n_rad, n_y, n_out, u):
-    """out[o] += c * radial[s] * Y[lm], paths (s, lm, o, c)."""
+def radial_poly(paths, n_rad, n_y, n_out, u, group=1, place=None):
+    """out[o] += c * radial[s] * Y[lm], paths (s, lm, o, c); group: bonds of a row per element, side by side.
+    place: the radials are several operands of n_rad[w] segments, radial[s] is segment place[s] = (w, segment)."""
     import cuequivariance as cue
-    d = cue.SegmentedTensorProduct.from_subscripts("u,,u")
-    for op, n in ((0, n_rad), (2, n_out)):
-        for _ in range(n):
-            d.add_segment(op, (u,))
-    for _ in range(n_y):
-        d.add_segment(1, ())
-    for p in paths:
-        d.add_path(*p[:3], c=p[3])
-    return cue.SegmentedPolynomial.eval_last_operand(d)
+    sizes = (n_rad,) if place is None else n_rad
+    place = [(0, s) for s in range(n_rad)] if place is None else place
+    y = len(sizes)
+    operations = []
+    for w, size in enumerate(sizes):
+        d = cue.SegmentedTensorProduct.from_subscripts("u,,u")
+        for op, n in ((0, size * group), (2, n_out)):
+            for _ in range(n):
+                d.add_segment(op, (u,))
+        for _ in range(n_y * group):
+            d.add_segment(1, ())
+        for g in range(group):
+            for s, lm, o, c in paths:
+                if place[s][0] == w:
+                    d.add_path(g * size + place[s][1], g * n_y + lm, o, c=c)
+        operations.append(([w, y, y + 1], d))
+    vec = lambda n: cue.SegmentedOperand([(u,)] * n)
+    inputs = [vec(size * group) for size in sizes] + [cue.SegmentedOperand([()] * (n_y * group))]
+    return cue.SegmentedPolynomial(inputs, [vec(n_out)], operations)
 
 
 def couple_poly(terms, n_left, n_right, n_out, u):

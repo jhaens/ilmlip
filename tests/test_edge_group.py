@@ -80,6 +80,36 @@ def test_backflow_factors_as_an_operand_equal_columns_of_y(group):
         assert jnp.abs(g - h).max() < 1e-12
 
 
+@pytest.mark.parametrize("group", [1, 4])
+def test_radials_in_two_arrays(group):
+    """Radial functions in two arrays (the message's and the others), in the message's bond sum and in
+    layer 0's, whose segments lie in either array in any order: as from one array."""
+    rng = np.random.default_rng(4)
+    split = 2                                   # of the N_RAD segments are the first array
+    call = jax_md._cuex_call(jnp.float64, "naive")
+    rad, Y, x, nbr, ind_i = bonds(rng)
+    a = sum(n for n, _ in BLOCKS)
+    cut = lambda r: (r[:, :split * U], r[:, split * U:])
+    # the message: its paths take the first array, the back-flow's node is the second
+    own = [(int(rng.integers(split)), *p[1:]) for p in paths(rng, 10, N_NODE)]
+    flow = [(int(rng.integers(split)), p[1], int(rng.integers(split, N_RAD)), *p[3:]) for p in paths(rng, 6, N_NODE)]
+    sources = [(own, N_NODE), (flow, N_RAD)]
+    # layer 0: its segments 0, 1, 2 are segment 0 of the second array and segments 1, 0 of the first
+    sums = [(s, int(rng.integers(N_Y)), int(rng.integers(N_OUT)), float(rng.normal())) for s in (0, 1, 2, 0, 1, 2)]
+    place = [(1, 0), (0, 1), (0, 0)]
+    ordered = lambda r: jnp.concatenate([r[:, split * U:], r[:, U:split * U], r[:, :U]], axis=1)
+    edge = lambda *args, **kw: jax_md._cuex_edge(call, "t", N_Y, *args, N_OUT, U, group, **kw)
+    for one, two, nodes, whole in (
+            (edge(sources, N_RAD), edge(sources, N_RAD, split=split), [(x, nbr)], lambda r: r),
+            (edge([(sums, 0)], N_RAD), edge([(sums, 0)], (split, N_RAD - split), place=place), [(None, None)], ordered)):
+        f_one = lambda r, Y: one(whole(r), Y, nodes, ind_i, BLOCKS, a)
+        f_two = lambda r, Y: two(cut(r), Y, nodes, ind_i, BLOCKS, a)
+        scalar = lambda f: lambda *z: jnp.sum(jnp.sin(f(*z)) * jnp.arange(1, a * N_OUT * U + 1).reshape(a, -1))
+        assert jnp.abs(f_two(rad, Y) - f_one(rad, Y)).max() < 1e-12
+        for g, h in zip(jax.grad(scalar(f_two), (0, 1))(rad, Y), jax.grad(scalar(f_one), (0, 1))(rad, Y)):
+            assert jnp.abs(g - h).max() < 1e-11          # GPU round-off
+
+
 def test_group_is_a_divisor_of_the_width():
     assert [jax_md._edge_group(K, 4) for K in (1, 2, 5, 6, 8, 18, 20, 22)] == [1, 2, 1, 3, 4, 3, 4, 2]
     assert jax_md._edge_group(20, 1) == 1 and jax_md._edge_group(4, 12) == 4

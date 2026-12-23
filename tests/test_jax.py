@@ -1,7 +1,10 @@
 """The JAX engine (JaxCalculator) against the torch model: kernels, neighbour lists, precision, bounds."""
 import inspect
 import json
+import os
 import sys
+import weakref
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -17,7 +20,7 @@ from ase.md.verlet import VelocityVerlet
 
 import test_bounds
 from conftest import CONFIGS, KERNELS, SHAPES, SPECIES, results, same_on_device, structures, tiny
-from test_switches import ALL, CASES, build, calibrate
+from test_switches import ALL, BOUNDS, CASES, build, calibrate
 from test_vcut import tiny as tiny_vcut
 from ilmlip import jax_md
 from ilmlip.calculator import TorchCalculator
@@ -87,7 +90,7 @@ def check_list_follows_cell(calc, m, at):
 def test_list_follows_cell(spatial_order):
     m = tiny()
     calc = JaxCalculator(from_torch(m, "float64"), kernels="xla", skin=0.5, background_compile=False,
-                         spatial_order=spatial_order)
+                         spatial_order=spatial_order, neighbour_list="host")
     check_list_follows_cell(calc, m, bulk("NaCl", "rocksalt", a=5.64).repeat((2, 2, 2)))
 
 
@@ -695,7 +698,8 @@ def test_ase_semantics_of_the_snapshot():
 
 @pytest.mark.skipif("fused-reference" not in KERNELS, reason="cuequivariance-jax not installed")
 @pytest.mark.parametrize("shape", list(SHAPES))
-@pytest.mark.parametrize("ranks", [(4, 2), (2, 4)], ids=["bispec_rank_below_rank", "bispec_rank_above_rank"])
+@pytest.mark.parametrize("ranks", [(4, 2), (2, 4), (48, 6)],
+                         ids=["bispec_rank_below_rank", "bispec_rank_above_rank", "rank_split"])
 @pytest.mark.parametrize("lead", [0, 3])
 def test_gram_polynomial_is_the_triangles_and_the_bispectrum(shape, ranks, lead):
     from ilmlip.fused import gram2_poly, stack_plan
@@ -715,12 +719,38 @@ def test_gram_polynomial_is_the_triangles_and_the_bispectrum(shape, ranks, lead)
     A = Q.reshape(R, -1)
     bispec = f(*[dict(A=A, c2=c2(A, A)[0])[x] for x in names])[0]
     old = np.concatenate(tri + [bispec], axis=1)
-    x = np.zeros((R, 2 * n_m, u))
-    x[:, :n_m, :r], x[:, n_m:, :rb] = P, Q
-    x = x.reshape(R, -1)
-    new = gram2_poly(2 * n_m, u, n_seg, quad, cubic)(x, x)[0]
+    pw = jax_md._gram_split(r, rb) * u              # P: that many segments per (l, m); Q: one
+    x = np.concatenate([np.pad(z, ((0, 0), (0, 0), (0, w - z.shape[2]))).reshape(R, -1) for z, w in ((P, pw), (Q, u))], 1)
+    assert (jax_md._gram_split(r, rb) > 1) == (r == 48)
+    new = gram2_poly(x.shape[1] // u, u, n_seg, quad, cubic)(x, x)[0]
     assert new.shape == (R, n_seg * u) and np.isfinite(new).all()
     assert np.abs(new[:, at] - old).max() <= 1e-12 * np.abs(old).max()
+
+
+@pytest.mark.skipif("fused-reference" not in KERNELS, reason="cuequivariance-jax not installed")
+@pytest.mark.parametrize("bounded", [False, True])
+def test_shared_radials_give_the_same_forces(monkeypatch, bounded):
+    """Layer 0 takes the message's radial functions from the same arrays when they are all among its own
+    (taper widths 4 and 4, 4 message channels), with per-pair weights (more than two species)."""
+    kw = dict(n_channels=8, taper=[8, 4, 4], n_message=4, **(BOUNDS if bounded else {}))
+    real, taken = jax_md._shared_radials, []
+
+    def run(shared):
+        monkeypatch.setattr(jax_md, "_shared_radials", lambda *a: taken.append(real(*a)) or taken[-1] if shared else None)
+        calc = JaxCalculator(from_torch(build(**kw), "float64"), kernels="fused-reference")
+        out = [results(calc, structures()[name]) for name in ("triclinic", "nacl")]      # per bond, per species
+        assert calc.kernels == "fused-reference"
+        return np.concatenate(out)
+    new = run(True)
+    assert taken and all(taken)
+    old = run(False)
+    assert np.abs(new - old).max() <= 1e-12 * max(1.0, np.abs(old).max())
+
+
+def test_gram_rank_split_rule():
+    """The most segments that leave max(bispec rank, 16) channels each: the ranks of XL, XXL and XS to L."""
+    got = [jax_md._gram_split(r, rb) for r, rb in ((48, 16), (64, 16), (12, 6), (14, 8), (15, 8), (48, 24), (20, 4))]
+    assert got == [3, 4, 1, 1, 1, 2, 1]
 
 
 def test_host_memory_is_on_by_default_for_a_gpu_only(monkeypatch):
@@ -786,6 +816,54 @@ def test_auto_kernels_on_a_gpu_without_the_fused_ones_warn_once(monkeypatch):
 def test_no_fused_warning_for_xla_or_the_cpu(monkeypatch, recwarn):
     jm = gpu_model(monkeypatch, "ImportError: missing")
     assert JaxCalculator(jm, kernels="xla", background_compile=False).kernels == "xla"
-    cpu = from_torch(tiny(), "float64")
+    cpu = from_torch(tiny(), "float64", device="cpu")
     assert JaxCalculator(cpu).kernels == "xla"
     assert not [w for w in recwarn if "fused" in str(w.message)]
+
+
+def test_deleted_calculators_are_freed():
+    """The next compile frees a deleted calculator, although compiling freezes the garbage collector."""
+    m, at, old = tiny(**SHAPES["S"]), next(iter(structures().values())), []
+    for _ in range(3):
+        jc = JaxCalculator(from_torch(m, "float64"), kernels="xla")
+        results(jc, at.copy())
+        old.append(weakref.ref(jc))
+        del jc
+    assert old[0]() is None and old[1]() is None
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("species", [[0], [0, 1], [0, 1, 2]])
+def test_pair_tables_in_numpy_equal_the_compiled_ones(dtype, species):
+    jm = from_torch(tiny(), dtype)
+    present = np.full(1 << int(np.ceil(np.log2(len(species)))), len(jm.species), np.int32)
+    present[:len(species)] = species
+    host, jitted = jm.pair_tables(present), jm.pair_build(present)
+    assert jm._host_T is not None
+    assert jax.tree.structure(host) == jax.tree.structure(jitted)
+    for a, b in zip(jax.tree.leaves(host), jax.tree.leaves(jitted)):
+        assert a.shape == b.shape and a.dtype == b.dtype
+        np.testing.assert_allclose(a, b, rtol=0, atol=20 * np.finfo(dtype).eps * max(1.0, np.abs(b).max()))
+
+
+def test_jax_cache_is_opt_in(monkeypatch, tmp_path):
+    names = ("jax_compilation_cache_dir", "jax_compilation_cache_max_size")
+    before = [getattr(jax.config, n) for n in names]
+    monkeypatch.setenv("ILMLIP_CACHE_DIR", str(tmp_path))
+    kernels = os.environ.get("CUEQUIVARIANCE_OPS_NVRTC_CACHE_DIR")
+    try:
+        jax.config.update(names[0], None)
+        monkeypatch.setattr(jax_md, "_JAX_CACHE", False)
+        jax_md._disk_caches()
+        assert jax.config.jax_compilation_cache_dir is None
+        monkeypatch.setattr(jax_md, "_JAX_CACHE", True)
+        jax_md._disk_caches()
+        assert jax.config.jax_compilation_cache_dir == str(tmp_path / "jax")
+        assert jax.config.jax_compilation_cache_max_size == 2 << 30
+        jax.config.update(names[0], "mine")
+        jax_md._disk_caches()
+        assert jax.config.jax_compilation_cache_dir == "mine"
+        assert os.environ.get("CUEQUIVARIANCE_OPS_NVRTC_CACHE_DIR") == kernels
+    finally:
+        for n, v in zip(names, before):
+            jax.config.update(n, v)

@@ -6,11 +6,14 @@ The couplings run unrolled in XLA or as fused cuEquivariance kernels ("fused"; "
 is the same polynomials in plain JAX, for tests). Very large systems run in chunks with a halo,
 with the same result.
 """
+import functools
 import gc
 import math
 import os
+import threading
 import time
 import warnings
+from contextlib import suppress
 from pathlib import Path
 
 import jax
@@ -26,8 +29,12 @@ from . import vcut
 
 _MD_STATIC = ("n_atoms", "width", "want_stress")
 _XLA_OPTIONS = {"xla_gpu_dot_merger_threshold_mb": 0}  # readout-gradient dots copied apart per layer
-_PAIR_MATMUL = 16            # up to this many species pairs: one matrix product
+_PAIR_MATMUL = 4             # up to this many species pairs: layer 0 as matrix products, not a sum over bonds
+_ELEMENTWISE = 4096          # layer 0 of one species: elementwise up to this many weights (more take XLA minutes)
 _MAX_PAIR_TABLES = 256       # sets of species whose pair tables a model keeps on the device
+_HOST_PAIR_SPECIES = 16      # up to this many (padded) species the pair tables are built in numpy: no compile
+# JAX's persistent compilation cache under the ilmlip cache folder (_disk_caches)
+_JAX_CACHE = os.environ.get("ILMLIP_JAX_CACHE", "") == "1"
 _EXPAND_PATHS = 512          # c2 is written into a product stack of at most this many paths
 _MERGE_CHANNELS = 4          # channel classes of layer 0 share one polynomial from this common divisor on
 # "out": the packed result of a step goes to pinned host memory, "io": the positions are read from there
@@ -37,12 +44,13 @@ if _HOST_MEMORY not in ("", "off", "0", "out", "io"):
     raise ValueError(f"ILMLIP_JAX_HOST_MEMORY must be empty, off, 0, out or io, not {_HOST_MEMORY!r}")
 # the host thread polls for the end of a step instead of sleeping until the runtime wakes it
 _SPIN = os.environ.get("ILMLIP_JAX_SPIN", "") == "1"
-# bonds of a row per element of the fused bond sum of the message layers (1: one per element); table
-# widths are multiples of 4.  Unset: 4 up to 16 message channels, 2 above
+# bonds of a row per element of the fused bond sums (1: one per element); table
+# widths are multiples of 4.  Unset: 4 for layer 0 and up to 16 message channels, 2 above
 _EDGE_GROUP = os.environ.get("ILMLIP_JAX_EDGE_GROUP", "")
 if _EDGE_GROUP and (not _EDGE_GROUP.isdigit() or int(_EDGE_GROUP) < 1):
     raise ValueError(f"ILMLIP_JAX_EDGE_GROUP must be a positive integer, not {_EDGE_GROUP!r}")
 _EDGE_GROUP = int(_EDGE_GROUP) if _EDGE_GROUP else 0
+_LOOP_SUM = 32               # XLA compiles a sum of fewer terms as a plain loop over its results, which is faster
 
 
 def _message_group(u):
@@ -505,10 +513,38 @@ def _method(kernels):
     return "naive" if kernels == "fused-reference" else "uniform_1d"
 
 
+def _cache_folder(name):
+    """<ILMLIP_CACHE_DIR or ~/.cache/ilmlip>/name, for this user only; None when ILMLIP_CACHE_DIR
+    is "off" or the folder cannot be made."""
+    base = os.environ.get("ILMLIP_CACHE_DIR") or "~/.cache/ilmlip"
+    if base == "off":
+        return None
+    try:
+        path = Path(base).expanduser().resolve() / name
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.chmod(0o700)
+    except (OSError, RuntimeError):      # RuntimeError: no home folder
+        return None
+    return str(path)
+
+
+def _disk_caches():
+    """JAX's programs kept between processes, with ILMLIP_JAX_CACHE=1.  What the user has set stays.
+    cuEquivariance's kernel cache is not switched on: processes filling it at once leave it broken."""
+    if _JAX_CACHE and jax.config.jax_compilation_cache_dir is None:
+        path = _cache_folder("jax")
+        if path:
+            jax.config.update("jax_compilation_cache_dir", path)
+            if jax.config.jax_compilation_cache_max_size == -1:
+                jax.config.update("jax_compilation_cache_max_size", 2 << 30)
+
+
 def _start_backend():
     # cuEquivariance's library links against the CUDA libraries JAX loads when its
     # backend starts: import it after this
-    return jax.default_backend()
+    backend = jax.default_backend()
+    _disk_caches()
+    return backend
 
 
 def fused_unavailable():
@@ -607,40 +643,48 @@ def _edge_group(K, limit):
     return max(g for g in range(1, min(K, limit) + 1) if K % g == 0)
 
 
-def _cuex_edge(call, name, n_y, sources, n_rad, n_out, u, group=1, n_flow=0):
-    """_xla_edge as one fused kernel.  group: most bonds of a row per kernel element, for sums with a node
-    (message layers); every block of rows takes the largest divisor of its width up to it.  n_flow: the
-    back-flow's Y factors are not columns of Y but the operand `flow` (bonds, n_flow) of op."""
+def _split(x, ends):
+    """x[e0:e1] between these ends, with a concatenation as derivative."""
+    f = jax.custom_vjp(lambda x: tuple(x[e0:e1] for e0, e1 in zip(ends[:-1], ends[1:])))
+    f.defvjp(lambda x: (f(x), None), lambda _, c: (jnp.concatenate(c),))
+    return f(x)
+
+
+def _cuex_edge(call, name, n_y, sources, n_rad, n_out, u, group=1, n_flow=0, split=0, place=None):
+    """_xla_edge as one fused kernel.  group: most bonds of a row per kernel element; every block of rows
+    takes the largest divisor of its width up to it.  n_flow: the back-flow's Y factors are not columns
+    of Y but the operand `flow` (bonds, n_flow) of op.  split (message_poly) and place (radial_poly, with
+    n_rad per operand): op takes its radial functions as a tuple of arrays."""
     from .fused import edge_poly, message_poly, radial_poly
     polys = {}
 
     def poly(G):
         if G not in polys:
             if len(sources) == 2:
-                polys[G] = message_poly(sources, n_rad, n_y, n_out, u, G, n_flow)
+                polys[G] = message_poly(sources, n_rad, n_y, n_out, u, G, n_flow, split)
             elif sources[0][1]:
                 polys[G] = edge_poly(sources[0][0], n_rad, n_y, sources[0][1], n_out, u, G)
             else:
-                polys[G] = radial_poly(sources[0][0], n_rad, n_y, n_out, u)
+                polys[G] = radial_poly(sources[0][0], n_rad, n_y, n_out, u, G, place)
         return polys[G]
 
     def op(rad, Y, nodes, ind_i, blocks, a, flow=None):
         used = [(x, i) for x, i in nodes if x is not None]
-        groups = [_edge_group(K, group) if used else 1 for _, K in blocks]
+        each = [*(rad if isinstance(rad, tuple) else (rad,)), Y] + ([] if flow is None else [flow])
+        groups = [_edge_group(K, group) for _, K in blocks]
         if max(groups) == 1:
-            return call(poly(1), [rad, Y] + [x for x, _ in used] if flow is None else [rad, Y, flow] + [x for x, _ in used],
-                        (a, n_out * u), [None] * (2 + (flow is not None)) + [i for _, i in used] + [ind_i], name)
-        (x, nbr), = used
+            return call(poly(1), each + [x for x, _ in used], (a, n_out * u),
+                        [None] * len(each) + [i for _, i in used] + [ind_i], name)
         ends, out = np.cumsum([0] + [n * K for n, K in blocks]), []
-        for e0, e1, (n, K), G in zip(ends[:-1], ends[1:], blocks, groups):
+        parts = zip(*[_split(v, ends) for v in each])
+        for e0, e1, (n, K), G, part in zip(ends[:-1], ends[1:], blocks, groups, parts):
             if not n:
                 continue
             q = n * K // G
-            nb = nbr[e0:e1].reshape(q, G)
-            rows = None if G == K else jnp.repeat(jnp.arange(n, dtype=nbr.dtype), K // G)
-            each = [rad, Y] + ([] if flow is None else [flow])
-            out.append(call(poly(G), [v[e0:e1].reshape(q, -1) for v in each] + [x] * G, (n, n_out * u),
-                            [None] * len(each) + [nb[:, g] for g in range(G)] + [rows], name if G == 1 else f"{name}_g{G}"))
+            at = [i[e0:e1].reshape(q, G)[:, g] for _, i in used for g in range(G)]
+            rows = None if G == K else jnp.repeat(jnp.arange(n, dtype=ind_i.dtype), K // G)
+            out.append(call(poly(G), [v.reshape(q, -1) for v in part] + [x for x, _ in used for _ in range(G)],
+                            (n, n_out * u), [None] * len(each) + at + [rows], name if G == 1 else f"{name}_g{G}"))
         return out[0] if len(out) == 1 else jnp.concatenate(out)
     return op
 
@@ -707,14 +751,14 @@ def _readout_rows(w1, rows, u, at):
     return W
 
 
-def _gram_tables(V, n_out, w1, col, widths=None):
+def _gram_tables(V, n_out, w1, col, segments=None):
     """The Gram readout on the last layer's A (a, n_out * k) from feature `col` on: W maps the
     scalars to the first readout layer's hidden columns, the projections P[l, m, rank] and the
     bispectrum's base [lm, bispec rank]; the other features start at the returned column.
-    widths: the columns of each (l, m) of P and of the base, at least their ranks (zeros after)."""
+    segments: (s, u), P has s * u columns per (l, m) and the base u, at least their ranks (zeros after)."""
     G, k, h = V["gram"], V["n_message"], w1.shape[0]
     r, rb = G["rank"], G["bispec_rank"]
-    pw, qw = widths or (r, rb)
+    pw, qw = (segments[0] * segments[1], segments[1]) if segments else (r, rb)
     n_m = sum(2 * l + 1 for l in range(len(G["degrees"])))
     W = np.zeros((n_out * k, h + n_m * (pw + qw)))
     rows0 = np.asarray(G["degrees"][0]["rows"])
@@ -731,17 +775,27 @@ def _gram_tables(V, n_out, w1, col, widths=None):
     return W, col + k * len(rows0)
 
 
-def _pair_radial(g, pair, H, n_pairs):
+def _pair_radial(radial, pair, H, n_pairs):
     """sum_k g[e, k] H[pair[e], k, n] of a table H (pairs * basis, n), in full precision like the sum of
-    the compiled torch model.  A few pairs in one matrix product, in which the other pairs' zeros are
-    exact; many in one fused sum."""
-    hi = jax.lax.Precision.HIGHEST
+    the compiled torch model; radial: (r, g(r), dg/dr) of the bonds."""
+    g = radial[1]
     if n_pairs == 1:
-        return jnp.matmul(g, H, precision=hi)
-    if n_pairs <= _PAIR_MATMUL:
-        hot = (pair[:, None] == jnp.arange(n_pairs, dtype=pair.dtype)).astype(g.dtype)
-        return jnp.matmul((hot[:, :, None] * g[:, None, :]).reshape(g.shape[0], -1), H, precision=hi)
-    return jnp.sum(g[:, :, None] * H.reshape(n_pairs, g.shape[1], -1)[pair], axis=1)
+        return jnp.matmul(g, H, precision=jax.lax.Precision.HIGHEST)
+    return _table_sum(*radial, pair, H.reshape(n_pairs, g.shape[1], -1))
+
+
+@jax.custom_vjp
+def _table_sum(r, g, dg, pair, H):
+    return jnp.sum(g[:, :, None] * H[pair], axis=1)
+
+
+def _table_sum_bwd(res, c):
+    # contracted with the derivative of the sum in one pass: one number per bond, not one per basis function
+    dg, pair, H = res
+    return jnp.sum(c * sum(dg[:, k, None] * H[pair, k] for k in range(H.shape[1])), axis=1), None, None, None, None
+
+
+_table_sum.defvjp(lambda *x: (_table_sum(*x), x[2:]), _table_sum_bwd)
 
 
 def _triangle(r):
@@ -768,32 +822,44 @@ def _triangle(r):
     return f
 
 
+def _gram_split(r, rb):
+    """Segments the Gram rank r is cut into: as many as leave each r // s >= max(rb, 16) channels."""
+    return max((s for s in range(1, r + 1) if r % s == 0 and r // s >= max(rb, 16)), default=1)
+
+
 def _gram2(G, lmax_feat, lead=0):
     """The Gram features as the paths of fused.gram2_poly.  x holds P[l, m, i] and the bispectrum's base
-    Q[lm, k] as segments of u = max(rank, bispec rank) channels (zeros after the ranks), P first.
-    out[l * rank + i, j] = sum_m P[l, m, i] P[l, m, j] (the square, whose lower triangle the readout
-    ignores), out[n_sq + q, k] the bispectrum (c3 of c2 expanded); segments after those are filler (a
+    Q[lm, k] in segments of u channels, P first: s = _gram_split segments per (l, m) of P, one per lm
+    of Q, u = max(rank // s, bispec rank) (zeros after the ranks).  The squares sum_m P[l, m, i]
+    P[l, m, j] are rows i of which only the segments from i's own on are written (the readout takes
+    j >= i), then out[n_sq + q, k] the bispectrum (c3 of c2 expanded); segments after those are filler (a
     segment must be written, the readout gives them no weight), as many as make `lead` + the late
     features a multiple of 4 (aligned GEMM) where that is possible.
     Returns (u, n_out, quad, cubic, rows), rows: the feature, segment * u + channel, of each of
     the readout's late features (the triangle by degree, row by row; the bispectrum by output, k)."""
     r, rb, n_b = G["rank"], G["bispec_rank"], G["n_bispec"]
-    n_m, u = (lmax_feat + 1) ** 2, max(r, rb)
-    n_sq = (lmax_feat + 1) * r
+    s = _gram_split(r, rb)
+    n_m, u = (lmax_feat + 1) ** 2, max(r // s, rb)
+    quad, where, n_sq = [], {}, 0
+    for l in range(lmax_feat + 1):
+        for i in range(r):
+            for b in range(i // u, s):           # segment n_sq: P[l, :, i] P[l, :, segment b]
+                quad += [((l * l + m) * s * u + i, (l * l + m) * s + b, n_sq, 1.0) for m in range(2 * l + 1)]
+                where[l, i, b] = n_sq
+                n_sq += 1
     n_out = n_sq + n_b
     n_out += next((f for f in range(4) if (lead + (n_out + f) * u) % 4 == 0), 0)
-    quad = [(l * l * u + m * u + i, l * l + m, l * r + i, 1.0)
-            for l in range(lmax_feat + 1) for m in range(2 * l + 1) for i in range(r)]
     quad += [(0, 0, o, 1.0) for o in range(n_sq + n_b, n_out)]
     t2, t3 = (_coupling_terms(G["products"]["c2"])[0],
               _coupling_terms(G["products"]["c3"], range(n_b))[0])
     by_out = {}
     for l, r2, c, o in t2:
         by_out.setdefault(o, []).append((l, r2, c))
-    cubic = [(n_m + l, n_m + r2, n_m + rr, n_sq + q, c3 * c2)
+    q0 = n_m * s
+    cubic = [(q0 + l, q0 + r2, q0 + rr, n_sq + q, c3 * c2)
              for l2, rr, c3, q in t3 for l, r2, c2 in by_out.get(l2, ())]
     i, j = np.triu_indices(r)
-    rows = np.concatenate([(l * r + i) * u + j for l in range(lmax_feat + 1)]
+    rows = np.concatenate([np.array([where[l, a, b // u] * u + b % u for a, b in zip(i, j)]) for l in range(lmax_feat + 1)]
                           + [((n_sq + np.arange(n_b)[:, None]) * u + np.arange(rb)).reshape(-1)])
     return u, n_out, quad, cubic, rows
 
@@ -846,12 +912,11 @@ def _layer0_plan(T):
     plan, col_lm, col_at = [], [], []
     start = np.cumsum([0] + list(V["chan"]))
     for u, members in classes.items():
-        c = dict(u=u, members=members, segments=[], paths=[], first={}, products={}, sizes=[])
+        c = dict(u=u, members=members, segments=[], paths=[], first={}, products={})
         n = {1: 0, 2: 0, 3: 0, 4: 0}
         for b in members:
             gmax, lo, hi = V["groups"][b]
             n1, ps, first = (gmax + 1) ** 2, V["prod0"][b], dict(n)
-            c["sizes"].append(n1)
             c["paths"] += [(len(c["segments"]) + int(deg[lm]), lm, n[1] + lm, 1.0) for lm in range(n1)]
             c["segments"] += [(l, lo, hi) for l in range(gmax + 1)]
             col_lm += [np.repeat(np.arange(n1), u)]
@@ -880,38 +945,60 @@ def _layer0_plan(T):
     return plan, (np.concatenate(col_lm), np.concatenate(col_at))
 
 
-def _pair_tables(T, present):
-    """Per-pair weights of the species present (padded), an argument of the steps: layer 0's
-    (with up to _PAIR_MATMUL pairs the matrix of layer0_species, for one species its non-zero part
-    (basis, columns); else (pairs * basis, columns) per bond sum), the message's and the back-flow's
-    radial functions (the back-flow via the order-1 map of the reverse pair's weights), side by side
-    as "radial"."""
+def _shared_radials(plan, lmax_feat, k):
+    """How layer 0 as one polynomial and the message's bond sum share the message's radial functions
+    (segments of k channels of degrees <= lmax_feat, layer 0's first k channels): (u, place, rest) with
+    u layer 0's channels per segment, place[s] = (0, segment of the message's radials, in u) or
+    (1, segment of the others) for layer 0's segment s, rest the columns of those others in
+    H["layer0"].  None unless every message radial is one of layer 0's and layer 0 has others."""
+    u = math.gcd(*(c["u"] for c in plan))
+    segs = [(l, at) for c in plan for l, lo, hi in c["segments"] for at in range(lo, hi, u)]
+    if k % u or any(at % u for _, at in segs):
+        return None
+    place, rest = [], []
+    for s, (l, at) in enumerate(segs):
+        if l <= lmax_feat and at < k:
+            place.append((0, l * (k // u) + at // u))
+        else:
+            place.append((1, len(rest)))
+            rest.append(s)
+    if not rest or len(segs) - len(rest) != (lmax_feat + 1) * k // u:
+        return None
+    return u, place, (np.asarray(rest)[:, None] * u + np.arange(u)).reshape(-1)
+
+
+def _pair_tables(T, present, xp=jnp):
+    """Per-pair weights of the species present (padded), an argument of the steps: layer 0's (with up to
+    _PAIR_MATMUL pairs the weights of layer0_species, else (pairs * basis, columns) per class of channels),
+    the message's and the back-flow's radial functions (the back-flow via the order-1 map of the reverse
+    pair's weights), side by side as "radial".  xp=np: T's arrays and present on the host."""
     V, n, dt = T["arch"], present.shape[0], T["head"].dtype
     S, k, n_basis, n_lm, full = V["n_species"], V["n_message"], T["n_basis"], T["n_lm"], jax.lax.Precision.HIGHEST
     plan, (col_lm, col_at) = _layer0_plan(T)
-    sp = jnp.minimum(present, S - 1)                     # padded entries: never a bond's pair
-    centre, nbr = jnp.repeat(sp, n), jnp.tile(sp, n)
+    sp = xp.minimum(present, S - 1)                     # padded entries: never a bond's pair
+    centre, nbr = xp.repeat(sp, n), xp.tile(sp, n)
     F, off, total = [], 0, sum(V["chan"])
     for d, c in zip(V["degrees"], V["chan"]):
         row = V["film"][centre * S + nbr]
         w = d["w"][None] * (1.0 + row[:, None, off:off + c]) + d["film"][None] * row[:, None, total + off:total + off + c]
         F.append(w * V["chem0"][nbr][:, None, :c])
         off += c
-    flat = lambda parts: jnp.concatenate(parts, axis=2).reshape(n * n * n_basis, -1)
+    flat = lambda parts: xp.concatenate(parts, axis=2).reshape(n * n * n_basis, -1)
     out = dict(present=present)
-    if n * n <= _PAIR_MATMUL and n == 1:
-        out["species"] = jnp.concatenate(F, axis=2)[0][:, col_at]
+    if n == 1 <= _PAIR_MATMUL and n_basis * len(col_at) <= _ELEMENTWISE:
+        out["species"] = xp.concatenate(F, axis=2)[0][:, col_at]
     elif n * n <= _PAIR_MATMUL:
-        hot = jnp.asarray(col_lm[:, None] == np.arange(n_lm), dt)
-        X = jnp.concatenate(F, axis=2)[:, :, col_at, None] * hot             # (pair, basis, column, lm)
-        X = jnp.transpose(X.reshape(n, n, n_basis, -1, n_lm), (1, 2, 4, 0, 3))
+        hot = xp.asarray(col_lm[:, None] == np.arange(n_lm), dt)
+        X = xp.concatenate(F, axis=2)[:, :, col_at, None] * hot             # (pair, basis, column, lm)
+        X = xp.transpose(X.reshape(n, n, n_basis, -1, n_lm), (1, 2, 4, 0, 3))
         out["species"] = X.reshape(n * n_basis * n_lm, -1)
     else:
         out["layer0"] = [flat([F[l][:, :, lo:hi] for l, lo, hi in c["segments"]]) for c in plan]
-    rev = (jnp.arange(n * n) % n) * n + jnp.arange(n * n) // n
-    Q = [jnp.matmul(F[l][rev], V["degrees"][l]["order1"], precision=full) for l in range(V["lmax_ind"] + 1)]
+    rev = (xp.arange(n * n) % n) * n + xp.arange(n * n) // n
+    exact = {} if xp is np else dict(precision=full)
+    Q = [xp.matmul(F[l][rev], V["degrees"][l]["order1"], **exact) for l in range(V["lmax_ind"] + 1)]
     # [message | back-flow]: one product per bond
-    out["radial"] = jnp.concatenate([flat([F[l][:, :, :k] for l in range(T["lmax_feat"] + 1)]), flat(Q)], axis=1)
+    out["radial"] = xp.concatenate([flat([F[l][:, :, :k] for l in range(T["lmax_feat"] + 1)]), flat(Q)], axis=1)
     return out
 
 
@@ -936,7 +1023,8 @@ def _energy_fns(T, dt, method):
         stack = _xla_rows
     else:
         call = _cuex_call(dt, method)
-        edge = lambda name, *args, n_y=n_lm, group=1, n_flow=0: _cuex_edge(call, name, n_y, *args, group, n_flow)
+        edge = lambda name, *args, n_y=n_lm, group=1, n_flow=0, **kw: _cuex_edge(call, name, n_y, *args, group,
+                                                                                n_flow, **kw)
         stack = lambda *args, **kw: _cuex_stack(call, *args, **kw)
 
     def stack1(ps, n1, want, u, head=None):
@@ -945,7 +1033,7 @@ def _energy_fns(T, dt, method):
         return apply, rows
 
     plan, _ = _layer0_plan(T)
-    runs = [(n1, c["u"]) for c in plan for n1 in c["sizes"]]
+    n_basis, runs = T["n_basis"], [((V["groups"][b][0] + 1) ** 2, c["u"]) for c in plan for b in c["members"]]
     w1, b1, act1 = _first_layer(T)
     kappa, a0, tau, zc = T.get("bound"), T.get("bond_scale"), T.get("feat_bound"), T.get("zbl_switch")
     fold = bool(kappa) and method is not None and _message_group(k) > 1      # gated back-flow Y as a fused operand
@@ -955,7 +1043,7 @@ def _energy_fns(T, dt, method):
     def whiten(idx):
         """x -> the features of the columns x (idx: the feature of each, -1: none) in units of their
         spread, squashed by tau."""
-        mean, std = (jnp.asarray(np.append(np.asarray(T[name], np.float64), pad)[idx], dt)
+        mean, std = (jnp.asarray(np.asarray(np.append(np.asarray(T[name], np.float64), pad)[idx], dt))
                      for name, pad in (("feat_mean", 0.0), ("feat_std", 1.0)))
 
         def squash(x):
@@ -968,9 +1056,9 @@ def _energy_fns(T, dt, method):
         last column is the feature of each row (+ 1, 0: none), which whiten takes."""
         select, W = _read_columns(W)
         if not tau:
-            W = jnp.asarray(W, dt)
+            W = jnp.asarray(np.asarray(W, dt))
             return lambda F: select(F) @ W
-        squash, W = whiten(W[:, -1].astype(int) - 1), jnp.asarray(W[:, :-1], dt)
+        squash, W = whiten(W[:, -1].astype(int) - 1), jnp.asarray(np.asarray(W[:, :-1], dt))
         return lambda F: squash(select(F)) @ W
 
     def gate(t, parts):
@@ -989,7 +1077,6 @@ def _energy_fns(T, dt, method):
         col += c["u"] * len(inv)
     wants, heads, bounds = [], [], [0]
     for c in plan:
-        c["op"] = edge("vv_edge0", [(c["paths"], 0)], len(c["segments"]), c["n_out"], c["u"])
         inv = {}
         for o, _, r in read.get(c["u"], []):
             inv.setdefault(o, []).extend(int(x) for x in r)
@@ -999,10 +1086,22 @@ def _energy_fns(T, dt, method):
     # the classes are one polynomial when their channels have a common divisor of some size
     cuts = [0, len(plan)] if math.gcd(*(c["u"] for c in plan)) >= _MERGE_CHANNELS else range(len(plan) + 1)
     orders = [_head_first(w, h) for w, h in zip(wants, heads)]
-    prod0, rows, perm = [], [], None
+    prod0, edge0, rows, perm = [], [], [], None
+    n_m_rad = (lmax_feat + 1) * k        # columns of the message's radial functions
+    shared = _shared_radials(plan, lmax_feat, k) if method is not None and len(cuts) == 2 else None
     for i, j in zip(cuts[:-1], cuts[1:]):
-        apply, r = stack([(c["products"], c["n_out"], w, c["u"]) for c, w in zip(plan[i:j], wants[i:j])],
-                         math.gcd(*(c["u"] for c in plan[i:j])), order=orders[i:j] if len(cuts) == 2 else None)
+        u, paths, n_seg, n_out = math.gcd(*(c["u"] for c in plan[i:j])), [], 0, 0
+        for c in plan[i:j]:
+            m = c["u"] // u
+            paths += [(n_seg + s * m + q, lm, n_out + o * m + q, x) for s, lm, o, x in c["paths"] for q in range(m)]
+            n_seg, n_out = n_seg + len(c["segments"]) * m, n_out + c["n_out"] * m
+        edge0.append((edge("vv_edge0", [(paths, 0)], n_seg, n_out, u, group=_message_group(1)), i, j))
+        if shared:
+            _, place, rest = shared
+            edge0_shared = edge("vv_edge0", [(paths, 0)], (n_m_rad // u, len(rest) // u), n_out, u,
+                                group=_message_group(1), place=place)
+        apply, r = stack([(c["products"], c["n_out"], w, c["u"]) for c, w in zip(plan[i:j], wants[i:j])], u,
+                         order=orders[i:j] if len(cuts) == 2 else None)
         prod0.append((apply, bounds[i], bounds[j]))
         rows += r
         perm = apply.perm
@@ -1025,8 +1124,12 @@ def _energy_fns(T, dt, method):
             sources.append(([(l, at(lm), lmax_feat + 1 + r, o, c) for l, lm, r, o, c in V["backflow"]], n_rad))
         n_flow = len(cols) if fold and flow is not None else 0
         W = _reduction(reds, rows, u_prev)
-        out = dict(W=jnp.asarray(W if perm is None else W[perm], dt), n_out=n_out, prod=None, flow=flow, fold=bool(n_flow),
+        W = np.asarray(W if perm is None else W[perm], dt)
+        out = dict(W=jnp.asarray(W), n_out=n_out, prod=None, flow=flow, fold=bool(n_flow),
                    op=edge("vv_edge", sources, n_rad, n_out, k, n_y=n_y, group=_message_group(k), n_flow=n_flow))
+        if t == 0 and shared:
+            out["op_shared"] = edge("vv_edge", sources, n_rad, n_out, k, n_y=n_y, group=_message_group(k),
+                                    n_flow=n_flow, split=lmax_feat + 1)
         if lay["prod"] is not None:
             inv = {o: r for (tt, o), r in V["inv"].items() if tt == t + 1}
             red = V["layers"][t + 1]["reduce"][0] if t + 1 < len(V["layers"]) else None
@@ -1048,13 +1151,13 @@ def _energy_fns(T, dt, method):
     G = V["gram"]
     h, r, rb = 0 if tau else w1.shape[0], G["rank"], G["bispec_rank"]     # tau: the scalars are late features
     n_m = (lmax_feat + 1) ** 2
-    col0, fused = col, method is not None
-    Wg, col = _gram_tables(V, layers[-1]["n_out"], w1[:h], col, (max(r, rb),) * 2 if fused else None)
+    col0, fused, split = col, method is not None, _gram_split(r, rb)
+    Wg, col = _gram_tables(V, layers[-1]["n_out"], w1[:h], col, (split, max(r // split, rb)) if fused else None)
     n_tri = (lmax_feat + 1) * r * (r + 1) // 2
     r3 = {3: list(range(G["n_bispec"]))}
     # GEMM dimensions that are multiples of 4 (16-byte aligned rows), as _read_columns
     n_y = Wg.shape[1]
-    Wg = jnp.asarray(np.pad(Wg, ((0, -Wg.shape[0] % 4), (0, -n_y % 4))), dt)
+    Wg = jnp.asarray(np.asarray(np.pad(Wg, ((0, -Wg.shape[0] % 4), (0, -n_y % 4))), dt))
     late = [np.concatenate([w1[:, col:col + n_tri].T,
                             _readout_rows(w1, r3, rb, {3: (col + n_tri, np.arange(G["n_bispec"]))})])]
     lead = 0
@@ -1065,7 +1168,7 @@ def _energy_fns(T, dt, method):
     if fused:
         u, n_seg, quad, cubic, at = _gram2(G, lmax_feat, lead)
         from .fused import gram2_poly
-        gram = gram2_poly(2 * n_m, u, n_seg, quad, cubic)
+        gram = gram2_poly((n_y - h) // u, u, n_seg, quad, cubic)
         W_gram = np.zeros((n_seg * u, late[0].shape[1]))
         W_gram[at] = late[0]
         late = [W_gram]
@@ -1077,58 +1180,70 @@ def _energy_fns(T, dt, method):
     W_late = np.pad(W_late, ((0, -W_late.shape[0] % 4), (0, 0)))
     if tau:
         squash_late, W_late = whiten(W_late[:, -1].astype(int) - 1), W_late[:, :-1]
-    W_late = jnp.asarray(W_late, dt)
+    W_late = jnp.asarray(np.asarray(W_late, dt))
     n_late = W_late.shape[0] - lead
     col += n_tri + rb * G["n_bispec"]
     assert col == T["n_features"], (col, T["n_features"])
-    b1 = jnp.asarray(b1, dt)
+    b1 = jnp.asarray(np.asarray(b1, dt))
 
     def geometry(vec, mu_c, mu_n):
-        """(r, g, Y) of the bond vectors."""
+        """(r, (r, g, dg/dr), Y) of the bond vectors."""
         r = jnp.maximum(jnp.sqrt(jnp.sum(vec * vec, axis=-1)), 1e-8)
-        rhat = vec / r[:, None]
-        u = vcut.scaled(T, r, mu_c, mu_n)
-        gY = jnp.concatenate([radial_basis(u, rcut, T["n_basis"], T["cheb_p"], jnp), angular(rhat, T["lmax"], jnp)], axis=1)
-        return r, gY[:, :T["n_basis"]], gY[:, T["n_basis"]:]
+        g, dg = jax.jvp(lambda r: radial_basis(vcut.scaled(T, r, mu_c, mu_n), rcut, T["n_basis"], T["cheb_p"], jnp),
+                        (r,), (jnp.ones_like(r),))
+        return r, (r, g, dg), angular(vec / r[:, None], T["lmax"], jnp)
 
     def layer0_species(g, Y, sp_n, sp_r, blocks, X, n):
         """All groups' A, [group | group ...]: the sums of g Y per neighbour species, in full precision
-        (geometry), times X; sp_n, sp_r: the species of the neighbours (bonds) and the rows.  One
-        species: X holds each column's weights per basis function, and both products are sums of
-        elementwise products."""
+        (geometry), times X; sp_n, sp_r: the species of the neighbours (bonds) and the rows.  One species
+        in a small model: X holds each column's weights per basis function, a sum of elementwise products."""
         ends = np.cumsum([0] + [c * K for c, K in blocks])
-        if n == 1:
-            G = jnp.concatenate([(g[e0:e1].reshape(c, K, -1, 1) * Y[e0:e1].reshape(c, K, 1, -1)).sum(1)
-                                 for e0, e1, (c, K) in zip(ends[:-1], ends[1:], blocks)])
+        if n > 1:
+            hot = (sp_n[:, None] == jnp.arange(n, dtype=sp_n.dtype)).astype(g.dtype)
+            g = (hot[:, :, None] * g[:, None, :]).reshape(g.shape[0], -1)
+
+        def total(g, Y, K):
+            if n == 1 and K < _LOOP_SUM:
+                return jnp.sum(g[:, :, :, None] * Y[:, :, None, :], axis=1)
+            return jnp.einsum("aKj,aKm->ajm", g, Y, precision=full)
+        G = jnp.concatenate([total(g[e0:e1].reshape(c, K, -1), Y[e0:e1].reshape(c, K, -1), K)
+                             for e0, e1, (c, K) in zip(ends[:-1], ends[1:], blocks)])
+        if X.shape[0] == n_basis:
             at, A = 0, []
             for n1, u in runs:
                 A.append((G[:, :, :n1, None] * X[:, at:at + n1 * u].reshape(1, -1, n1, u)).sum(1).reshape(G.shape[0], -1))
                 at += n1 * u
             return jnp.concatenate(A, axis=1)
-        hot = (sp_n[:, None] == jnp.arange(n, dtype=sp_n.dtype)).astype(g.dtype)
-        g = (hot[:, :, None] * g[:, None, :]).reshape(g.shape[0], -1)
-        G = jnp.concatenate([jnp.einsum("aKj,aKm->ajm", g[e0:e1].reshape(c, K, -1), Y[e0:e1].reshape(c, K, -1), precision=full)
-                             for e0, e1, (c, K) in zip(ends[:-1], ends[1:], blocks)])
         A = jnp.matmul(G.reshape(G.shape[0], -1), X, precision=full)
+        if n == 1:
+            return A
         hot = (sp_r[:, None] == jnp.arange(n, dtype=sp_r.dtype)).astype(g.dtype)
         return jnp.sum(A.reshape(A.shape[0], n, -1) * hot[:, :, None], axis=1)
 
     def bond_radials(g, pair, H, t):
         """Each bond's radial functions of the message and, for message layer t = 0, of the back-flow,
-        side by side in one product."""
-        table = H["radial"] if layers[t]["flow"] is not None else H["radial"][:, :(lmax_feat + 1) * k]
-        return _pair_radial(g, pair, table, H["present"].shape[0] ** 2)
+        side by side in one product; two arrays when the message's are also layer 0's (_shared_radials,
+        which first_layer then takes) and layer 0 is per bond."""
+        n2 = H["present"].shape[0] ** 2
+        if shared and layers[t]["flow"] is not None and "layer0" in H:
+            return tuple(_pair_radial(g, pair, x, n2) for x in (H["radial"][:, :n_m_rad], H["radial"][:, n_m_rad:]))
+        table = H["radial"] if layers[t]["flow"] is not None else H["radial"][:, :n_m_rad]
+        return _pair_radial(g, pair, table, n2)
 
-    def first_layer(g, Y, pair, sp_r, H, blocks, ind_i):
+    def first_layer(g, Y, pair, sp_r, H, blocks, ind_i, radials=None):
         """(the products of layer 0, its gate factors f or None); H: _pair_tables; pair, sp_r: each bond's pair
-        of species and each row's species, among H's."""
+        of species and each row's species, among H's; radials: bond_radials(.., 0) if at hand."""
         n = H["present"].shape[0]
         R = sum(c for c, _ in blocks)
         if "species" in H:
-            A = layer0_species(g, Y, pair % n, sp_r, blocks, H["species"], n)
+            A = layer0_species(g[1], Y, pair % n, sp_r, blocks, H["species"], n)
+        elif shared:
+            message = (_pair_radial(g, pair, H["radial"][:, :n_m_rad], n * n) if radials is None else radials[0])
+            others = jnp.concatenate(H["layer0"], axis=1)[:, shared[2]]
+            A = edge0_shared((message, _pair_radial(g, pair, others, n * n)), Y, [(None, None)], ind_i, blocks, R)
         else:
-            A = jnp.concatenate([c["op"](_pair_radial(g, pair, h0, n * n), Y, [(None, None)], ind_i, blocks, R)
-                                 for c, h0 in zip(plan, H["layer0"])], axis=1)
+            A = jnp.concatenate([op(_pair_radial(g, pair, jnp.concatenate(H["layer0"][i:j], axis=1), n * n), Y,
+                                    [(None, None)], ind_i, blocks, R) for op, i, j in edge0], axis=1)
         f = None
         if kappa:
             f = gate(0, [A])
@@ -1146,7 +1261,8 @@ def _energy_fns(T, dt, method):
         scale the senders' back-flow."""
         lay_t, flow = layers[t], layers[t]["flow"]
         R, E = sum(n for n, _ in blocks), sum(n * K for n, K in blocks)
-        rad, Y = radials[:E], Y[:E]
+        two = isinstance(radials, tuple)
+        rad, Y = tuple(x[:E] for x in radials) if two else radials[:E], Y[:E]
         more = {}
         if flow is not None and kappa:
             Ys = Y[:, flow]
@@ -1155,7 +1271,7 @@ def _energy_fns(T, dt, method):
                 more = dict(flow=Ys)
             else:
                 Y = jnp.concatenate([Y, Ys], axis=1)
-        last = lay_t["op"](rad, Y, [(It, nbr)], ind_i, blocks, R, **more)
+        last = lay_t["op_shared" if two else "op"](rad, Y, [(It, nbr)], ind_i, blocks, R, **more)
         if kappa:
             last = last * gate(t + 1, [last])[:, None]
         return last, None if lay_t["prod"] is None else lay_t["prod"](last, R)
@@ -1190,10 +1306,12 @@ def _energy_fns(T, dt, method):
     def site_energy(g, Y, pair, sp_r, H, lay, mu):
         """lay[t]: (blocks, centres, neighbours as rows) of layer t, whose bonds are the first of g and Y."""
         blocks, ind_i, _ = lay[0]
-        F, f0 = first_layer(g, Y, pair, sp_r, H, blocks, ind_i)
+        radials = bond_radials(g, pair, H, 0) if layers else None
+        F, f0 = first_layer(g, Y, pair, sp_r, H, blocks, ind_i, radials)
         Fs = [(None, F)]
         for t, (blocks, ind_i, nbr) in enumerate(lay[1:]):
-            last, F = receive(t, send(Fs[-1][1], t), g, Y, bond_radials(g, pair, H, t), blocks, ind_i, nbr, f0)
+            last, F = receive(t, send(Fs[-1][1], t), g, Y, bond_radials(g, pair, H, t) if t else radials,
+                              blocks, ind_i, nbr, f0)
             if F is not None:
                 Fs.append((t, F))
         R = sum(n for n, _ in blocks)
@@ -1560,6 +1678,7 @@ class JaxModel:
         self.dtype = np.dtype("float32" if str(dtype) == "tf32" else dtype)
         if self.dtype == np.float64 and not jax.config.read("jax_enable_x64"):
             raise RuntimeError("float64 needs enable_x64() before the model is built")
+        _start_backend()                 # sets up the disk caches before the first compile
         self.device = jax_device(device)
         put = lambda x: jax.device_put(np.asarray(x, self.dtype), self.device)
         self.T = _cast(tables, self.dtype, self.device)
@@ -1572,6 +1691,7 @@ class JaxModel:
         self.charge_spin_state = None
         self._steps, self._pairs = {}, {}
         self.pair_build = jax.jit(lambda present: _pair_tables(self.T, present))
+        self._host_T = None              # the tables of _pair_tables as numpy
 
     def pair_tables(self, present):
         """_pair_tables of the species present (padded), once per set of species."""
@@ -1579,7 +1699,13 @@ class JaxModel:
         if key not in self._pairs:
             if len(self._pairs) >= _MAX_PAIR_TABLES:
                 self._pairs.clear()
-            self._pairs[key] = self.pair_build(jax.device_put(present, self.device))
+            if len(present) > _HOST_PAIR_SPECIES:
+                self._pairs[key] = self.pair_build(jax.device_put(present, self.device))
+            else:
+                if self._host_T is None:
+                    used = {k: self.T[k] for k in ("arch", "head", "n_basis", "n_lm", "lmax", "lmax_feat")}
+                    self._host_T = jax.tree.map(lambda x: np.asarray(x) if isinstance(x, jax.Array) else x, used)
+                self._pairs[key] = jax.device_put(_pair_tables(self._host_T, present, np), self.device)
         return self._pairs[key]
 
     def md_step(self, kernels="xla", ordered=False):
@@ -1657,8 +1783,9 @@ class JaxCalculator(VerletCalculator):
     spatial_order: the steps see the atoms sorted along a space-filling curve, rebuilt with the
     list; results are in the order of the Atoms.  "auto": off after three changes of structure
     (each structure compiles steps of its own).
-    neighbour_list: "host" (vesin, rebuilt in a background thread) or "device" (a compiled cell
-    list on the model's device, rebuilt once an atom has moved 3/8 of the skin).  The host builds a
+    neighbour_list: "host" (vesin, rebuilt in a background thread), "device" (a compiled cell
+    list on the model's device, rebuilt once an atom has moved 3/8 of the skin) or "auto" (device on a
+    GPU: light atoms outrun the host's lists).  The host builds a
     list for each new structure, when an atom jumps beyond half the skin, when the device list
     outgrows its sizes or runs out of memory, and for chunks.
     """
@@ -1668,7 +1795,7 @@ class JaxCalculator(VerletCalculator):
     engine = "jax"
 
     def __init__(self, model, compute_stress=True, skin=1.5, kernels="auto",
-                 background_compile=None, chunk_atoms="auto", spatial_order="auto", neighbour_list="host", **kw):
+                 background_compile=None, chunk_atoms="auto", spatial_order="auto", neighbour_list="auto", **kw):
         if isinstance(model, (str, Path)):
             model = load(model)
         if kernels not in ("auto", "xla", "fused", "fused-reference"):
@@ -1677,9 +1804,11 @@ class JaxCalculator(VerletCalculator):
             raise ValueError(f"chunk_atoms must be 'auto', None or a count, got {chunk_atoms!r}")
         if spatial_order not in (True, False, "auto"):
             raise ValueError(f"spatial_order must be True, False or 'auto', got {spatial_order!r}")
-        if neighbour_list not in ("host", "device"):
-            raise ValueError(f"neighbour_list must be 'host' or 'device', got {neighbour_list!r}")
+        if neighbour_list not in ("auto", "host", "device"):
+            raise ValueError(f"neighbour_list must be 'auto', 'host' or 'device', got {neighbour_list!r}")
         on_gpu = model.device.platform == "gpu"
+        if neighbour_list == "auto":
+            neighbour_list = "device" if on_gpu else "host"
         reason = fused_unavailable() if on_gpu else None
         if kernels == "auto":
             if reason is not None:
@@ -1703,7 +1832,8 @@ class JaxCalculator(VerletCalculator):
         self._split = None           # (structure, species of the wider rows, extra width)
         self._launched = False       # a fused step has run on this device
         self.neighbour_list, self.n_device_builds = neighbour_list, 0
-        self._pairs = {}             # plan key -> jitted device list builder
+        self._pairs = {}             # plan key -> compiled device list builder
+        self._pairs_bg = None        # (plan key, thread compiling its builder)
 
     @property
     def n_chunks(self):
@@ -1839,6 +1969,8 @@ class JaxCalculator(VerletCalculator):
             return super()._moved(d2, atoms)
         if d2 > (0.375 * st["skin"]) ** 2:
             self._device_rebuild(atoms)
+        elif d2 > (0.1 * st["skin"]) ** 2 and self.background_compile:      # MD: a rebuild will come
+            self._compile_pairs_ahead(st["plan"]["key"])
         return False
 
     def _device_plan(self, st):
@@ -1854,20 +1986,47 @@ class JaxCalculator(VerletCalculator):
         cls = np.full(len(self.model.species), (1 << 30) if wide[0] else 0, np.int32)
         if wide[0]:
             cls[self._split[1]] = 0
-        args = st["args"]
-        own = (lambda x: x[args[12]]) if st["ordered"] else (lambda x: x)      # list -> Atoms order
-        return dict(key=key, mu=own(args[5]), ls=own(args[9]), cls=self._put((cls,))[0])
+        # in the order of the Atoms, as _state_extra has them in the order of the list
+        n = st["n"]
+        mu, ls = np.zeros((2, st["n_pad"]), np.int32)
+        mu[:n] = self._z2mu[st["numbers"]]
+        ls[:n] = np.unique(mu[:n], return_inverse=True)[1].reshape(n)
+        mu, ls, cls = self._put((mu, ls, cls))
+        return dict(key=key, mu=mu, ls=ls, cls=cls)
+
+    def _compile_pairs(self, key):
+        """_build_pairs of a plan, compiled for its shapes (also from a background thread)."""
+        n_pad, dt, S = key[0], self.dtype, self._aval
+        atoms = (S((n_pad,), np.int32),) * 2                                  # mu, ls
+        return jax.jit(_build_pairs(self.model.T, jnp.dtype(dt), *key)).lower(
+            S((n_pad, 3), dt), S((3, 3), dt), S((n_pad,), dt), *atoms, S((len(self.model.species),), np.int32),
+            S((), dt), S((), dt)).compile()
+
+    def _compile_pairs_ahead(self, key):
+        """_compile_pairs in a thread, so that the first device rebuild does not wait for it."""
+        if key in self._pairs or (self._pairs_bg is not None and self._pairs_bg[1].is_alive()):
+            return
+
+        def run():
+            with suppress(Exception):               # the rebuild compiles again and reports
+                self._pairs[key] = self._compile_pairs(key)
+        # not a daemon thread: one killed at exit inside the compiler aborts the process
+        th = threading.Thread(target=run, daemon=False)
+        self._pairs_bg = (key, th)
+        th.start()
 
     def _device_rebuild(self, atoms):
         """Install a list built on the device at these positions.  The host builds it (and new
         sizes) when the device list would be incomplete, and every list once the device failed."""
         st, plan = self._nl, self._nl["plan"]
         _, cap, _, _, n_bins, occupancy, ordered, _ = plan["key"]
-        if plan["key"] not in self._pairs:
-            self._pairs[plan["key"]] = jax.jit(_build_pairs(self.model.T, jnp.dtype(self.dtype), *plan["key"]))
+        if self._pairs_bg is not None and self._pairs_bg[0] == plan["key"]:
+            self._pairs_bg[1].join()
         h = atoms.cell.array
         st["pos"][:st["n"]] = atoms.positions
         try:
+            if plan["key"] not in self._pairs:
+                self._pairs[plan["key"]] = self._compile_pairs(plan["key"])
             pos, cell = self._put((st["pos"], h.astype(self.dtype)))
             out, stats = self._pairs[plan["key"]](pos, cell, st["args"][6], plan["mu"], plan["ls"], plan["cls"],
                                                   np.asarray(st["rcut"], self.dtype), np.asarray(self.skin, self.dtype))
@@ -1901,10 +2060,10 @@ class JaxCalculator(VerletCalculator):
             dt = jnp.dtype(self.dtype)
             energy = _energies(self.model.T, dt, kernels)[0]
             a, K = 1009, 13                               # sizes no feature axis has
-            species = (jnp.zeros(a, jnp.int32), self.model.pair_tables(np.zeros(1, np.int32)))
+            S = jax.ShapeDtypeStruct                      # shapes only: no array is made or compiled for
+            species = (S((a,), np.int32), jax.eval_shape(self.model.pair_build, S((1,), np.int32)))
             jaxpr = jax.make_jaxpr(jax.grad(lambda *x: energy(*x)[0]))(
-                jnp.zeros((a, 3), dt), jnp.zeros((a, K, 3), dt), jnp.zeros((a, K), jnp.int32),
-                jnp.zeros(a, jnp.int32), jnp.ones(a, dt), *species)
+                S((a, 3), dt), S((a, K, 3), dt), S((a, K), np.int32), S((a,), np.int32), S((a,), dt), *species)
             per = {"row": 1, "edge": 1}
 
             def walk(jp):
@@ -2041,7 +2200,10 @@ class JaxCalculator(VerletCalculator):
             if chunked:
                 raise _Unchunk from exc        # only the fused kernels run in chunks
             exe = compile_()
-        # compiled programs live long: keep full collections from walking them
+        # compiled programs live long: keep full collections from walking them.  Unfrozen and collected
+        # first: a frozen calculator deleted since would keep its programs' memory maps for good
+        gc.unfreeze()
+        gc.collect()
         gc.freeze()
 
         n_pad = key[0]

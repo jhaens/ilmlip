@@ -64,7 +64,7 @@
 //     the previous layer's block list -- for t=1 that's one of layer 0's several blocks, for t>1 the
 //     single block of layer t-1; reduceFrom/reduceTo are row indices in that block / in this layer's I);
 //     reduceW: Float32Array[sum nred of PvC*C] (PvC = that source block's C, C = this layer's block C;
-//     UNPADDED, i.e. not Cp-rounded, unlike the CPU's redW) with reduceWOff: Int32Array[nred+1] -- row f's
+//     UNPADDED, i.e. not Cp-rounded, unlike the CPU's weights) with reduceWOff: Int32Array[nred+1] -- row f's
 //     dense [PvC][C] matrix is reduceW.subarray(reduceWOff[f], reduceWOff[f+1]); I[reduceTo[f]][:] +=
 //     sum_c Pprev[reduceFrom[f]][c] * W[f][c][:]. Message gather (sparse YTerm list, CSR by output row
 //     o in [0, nbase) of this layer's block): ytermRowOff: Int32Array[nbase+1] (own per-message-layer
@@ -98,10 +98,7 @@
 //     if true, fmean/fstd: Float32Array[F] whiten+soft-clip x the same way cpu_engine.cpp's LAST stage
 //     does, after the Gram/bispectrum pass, before readout; not packed here when squash is false).
 //
-// Scope note: this is the FORWARD feature path only (engine.features(inp) / mode==1). ZBL energy
-// (zbl_z/zbl_rcov/zbl_apair/zbl_factor), the `core` ZBL-switch and squash's backward branch are the
-// readout/energy path and are out of scope -- only rcut, vc (volume-cutoff) and gate are needed here,
-// since they change the geometry/features themselves, not just the energy on top of them.
+// Forward features only (engine.features()): the ZBL energy and the backward pass belong to the readout.
 'use strict';
 (function (root) {
   const LMAX_SH = 6;

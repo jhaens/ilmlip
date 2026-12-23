@@ -187,11 +187,8 @@
       return {x: new Float32Array(m.HEAPU8.buffer, xp, n * nf), species: p.mu, n, nfeat: nf};
     }
 
-    // Like features(), but for when x is computed elsewhere (e.g. on the GPU) and only needed as
-    // input to finish(): it does the same engine-side setup (filter/geometry/message passing) without
-    // also computing x and the last layer's forward a first time, since finish() recomputes the last
-    // layer's forward anyway (see cpu_engine.cpp's split<T>, mode 3). Returns {species, n}; call
-    // finish(hs, gx) next, same as after features().
+    // features() without x and the last layer, for when x comes from elsewhere (the GPU): finish() computes
+    // that layer anyway. Returns {species, n}; call finish(hs, gx) next.
     prepare(inp) {
       const m = this.m, p = this._load(inp), n = p.n;
       const rc = m['_vv_prepare_' + this.t](this.h, n, p.pos, p.mu_, p.off, p.cj, p.csh, p.rev, this._nthreads(n),
