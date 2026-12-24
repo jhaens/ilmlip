@@ -750,7 +750,7 @@ nvtx = [
 
 [[package]]
 name = "cuequivariance"
-version = "0.14.0"
+version = "0.14.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "networkx" },
@@ -759,9 +759,9 @@ dependencies = [
     { name = "scipy" },
     { name = "sympy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/98/21/029606168bceb0be7a98bc1b4aef327916c798e0385e2b9c2b53d432a12d/cuequivariance-0.14.0.tar.gz", hash = "sha256:67c59c01a9902b020ddf2cba7cd289d65ec7fa8435660ecc3bd46cee2016c20e", size = 223134, upload-time = "2026-11-25T03:49:58.521Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/68/71/374e744ffae843ca85a989621bde1da9961407fa335f480f0b9b0dc2a56c/cuequivariance-0.14.1.tar.gz", hash = "sha256:604d202d1969dd69bc1ca0d5a6d0fcab596aa61e2e2e1718c164b090950267f0", size = 223129, upload-time = "2026-12-17T23:06:46.376Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ff/31/b0ba8a4df9db06fc9c5d433878af562f4010170f2a701ccdffb220ae400e/cuequivariance-0.14.0-py3-none-any.whl", hash = "sha256:27ee361aabdbc3a91b67e6fa34840b018997c378e634ba7307bfa219e8fe974b", size = 252696, upload-time = "2026-11-25T03:49:57.471Z" },
+    { url = "https://files.pythonhosted.org/packages/01/7b/258217c33629c2233a2d620e38bee28a165209e04183c1072781ed558aa4/cuequivariance-0.14.1-py3-none-any.whl", hash = "sha256:0b08685092b65a8435d43fcf2eb5df4caac05fc65326e61f592fe487662830ad", size = 252697, upload-time = "2026-12-17T23:06:45.124Z" },
 ]
 
 [[package]]
@@ -3857,9 +3857,6 @@ wheels = [
 name = "tqdm"
 version = "4.70.1"
 source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "colorama", marker = "python_version < '0'" },
-]
 sdist = { url = "https://files.pythonhosted.org/packages/0d/ea/b2a5bd54b28a324dae8211928b2d730b6547500342c7e6c6dea08bd0a485/tqdm-4.70.1.tar.gz", hash = "sha256:cefd0eca11b2a37a3aee776544d4f4ae913f02688135b5556b8788dfa474afc4", size = 171846, upload-time = "2026-09-11T07:25:16.601Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a7/03/921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/tqdm-4.70.1-py3-none-any.whl", hash = "sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73", size = 80199, upload-time = "2026-09-11T07:25:14.599Z" },
