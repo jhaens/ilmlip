@@ -13,7 +13,7 @@ if ! command -v em++ >/dev/null; then
   set -u
 fi
 mkdir -p "$out"
-exports=$(printf '_vv_%s_%s,' create f32 create f64 compute f32 compute f64 free f32 free f64 nfeat f32 nfeat f64 features f32 features f64 finish f32 finish f64 timers f32 timers f64 | sed 's/,$//')
+exports=$(printf '_vv_%s_%s,' create f32 create f64 compute f32 compute f64 free f32 free f64 nfeat f32 nfeat f64 features f32 features f64 prepare f32 prepare f64 finish f32 finish f64 timers f32 timers f64 | sed 's/,$//')
 common="-O3 -msimd128 -std=gnu++17 -fno-math-errno -ffp-contract=fast -fwasm-exceptions"
 link="-sMODULARIZE=1 -sEXPORT_ES6=0 -sENVIRONMENT=web,worker,node -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576 -sFILESYSTEM=0
   -sEXPORTED_FUNCTIONS=$exports,_malloc,_free -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAP32,HEAPF32,HEAPF64 -sNO_EXIT_RUNTIME=1"

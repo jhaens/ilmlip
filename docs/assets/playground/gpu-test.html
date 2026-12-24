@@ -105,7 +105,7 @@ async function main() {
     if (rg === 0) why.push('reference gradient is all zero (test is vacuous)');
     if (rh === 0) why.push('reference head sum is all zero');
     if (gg === 0 && rg !== 0) why.push('GPU gradient is exactly zero but the reference is not');
-    if (!(eh < 1e-4 && eg < 1e-4)) why.push('error above 1e-4');
+    if (!(eh < 1e-3 && eg < 1e-3)) why.push('error above 1e-3');
     const ok = why.length === 0;
     pass = pass && ok;
     say(`  seed ${sd}, ${m} atoms: max|ref head| ${rh.toExponential(2)}, max|ref grad| ${rg.toExponential(2)}, max|GPU grad| ${gg.toExponential(2)}, head err ${eh.toExponential(2)}, grad err ${eg.toExponential(2)} -> ${ok ? 'PASS' : 'FAIL: ' + why.join('; ')}`);

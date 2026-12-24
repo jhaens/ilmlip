@@ -53,11 +53,11 @@ For long runs use a GPU with the JAX extra (`pip install "ilmlip[cuda12]"`); for
 
 ## The first step is slow
 
-JAX compiles the step on a GPU and the C++ engine is built on a CPU the first time, so time a run after a warm-up of a few steps.
+JAX compiles the step on a GPU and the C++ engine is built on a CPU the first time, so time a run after a warm-up of a few steps. The GPU kernels are kept on disk for later processes; with `ILMLIP_JAX_CACHE=1` JAX's programs are too ([environment variables](reference.html#environment-variables)).
 
 ## The neighbour list
 
-The neighbour list holds pairs up to a skin of 1.5 Å beyond the cutoff (`skin`) and is rebuilt in a background thread when atoms have moved too far. With JAX on a GPU, `neighbour_list="device"` builds it on the GPU instead. Both options are in the [reference](reference.html#load_calculator).
+The neighbour list holds pairs up to a skin of 1.5 Å beyond the cutoff (`skin`) and is rebuilt when atoms have moved too far: on the GPU with JAX, else in a background thread (`neighbour_list="host"`). Both options are in the [reference](reference.html#load_calculator).
 
 ## Other things you may want
 

@@ -101,7 +101,7 @@ def test_builder_makes_atoms(main):
     assert "No structure" not in info(page)
     page.locator('#b-fields [data-key="layers"] input').fill("2")
     page.wait_for_function("document.getElementById('s-info').textContent.includes('Cu32')", timeout=30000)
-    assert page.inner_text("#b-status").startswith("Done")
+    assert page.inner_text("#b-status") == "Building done."
 
 
 ETHANOL = """
@@ -197,7 +197,7 @@ def test_smiles_single_action(main):
     assert btns.count() == 1 and btns.first.inner_text() == "Generate 3D"
     page.click("#b-lookup")
     page.wait_for_function("document.getElementById('s-info').textContent.includes('C2H6O')", timeout=60000)
-    assert page.inner_text("#b-status").startswith("Done")
+    assert page.inner_text("#b-status") == "Building done."
     page.route("**/pubchem.ncbi.nlm.nih.gov/**", lambda r: r.fulfill(status=404, body="no"))
     page.route("**/cactus.nci.nih.gov/**", lambda r: r.fulfill(status=404, body="no"))
     page.fill('#b-fields input[type=text]', "C(C")

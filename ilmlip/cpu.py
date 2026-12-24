@@ -32,7 +32,8 @@ import torch
 from ase.calculators.calculator import PropertyNotImplementedError, all_changes
 
 from .model import NO_STRESS, fold_charge_spin, load as load_torch, refuse_charge_spin, zbl_tables
-from .verlet import MIN_DISTANCE, VerletCalculator, check_energy, check_finite, check_forces, check_overlap
+from .verlet import (MIN_DISTANCE, VerletCalculator, _same_small, check_energy, check_finite, check_forces,
+                     check_overlap)
 from . import vcut
 
 SRC = Path(__file__).with_name("csrc") / "cpu_engine.cpp"
@@ -180,6 +181,7 @@ def _lib():
             compute.restype = I32
             compute.argtypes = [P, I32] + [P] * 11 + [I32, ctypes.c_char_p, I32]
             free.restype, free.argtypes = None, [P]
+        lib.vv_reverse_pairs.restype, lib.vv_reverse_pairs.argtypes = None, [I32] + [P] * 4
         _LIBS[so] = lib
     return _LIBS[so]
 
@@ -442,16 +444,16 @@ class CpuModel:
         if nc and len(rows):
             bond = pos[cj[idx]] - pos[rows] + csh[idx]
             check_overlap(np.sqrt(np.einsum("ij,ij->i", bond, bond)))
-        e, nb = np.zeros(1), np.zeros(1, np.int64)
-        e_atom, forces, vir = np.empty(n), np.empty((n, 3)), np.empty(9)
+        nb = ctypes.c_int64()
+        out = np.empty(10 + 4 * n)                          # energy, virial, site energies, forces
+        at = out.ctypes.data
         with self._lock:
             rc = self._compute(self._h, n, pos.ctypes.data, mu.ctypes.data, off.ctypes.data, cj.ctypes.data,
-                               csh.ctypes.data, rev.ctypes.data, e.ctypes.data, e_atom.ctypes.data,
-                               forces.ctypes.data, vir.ctypes.data, nb.ctypes.data, int(n_threads or 0),
-                               self._err, len(self._err))
+                               csh.ctypes.data, rev.ctypes.data, at, at + 80, at + 80 + 8 * n, at + 8,
+                               ctypes.byref(nb), int(n_threads or 0), self._err, len(self._err))
             if rc:
                 raise RuntimeError(f"CPU engine: {self._err.value.decode()}")
-        return float(e[0]), e_atom, forces, vir.reshape(3, 3), int(nb[0])
+        return float(out[0]), out[10:10 + n], out[10 + n:].reshape(n, 3), out[1:10].reshape(3, 3), nb.value
 
     def check_pairs(self, mu, off, cj, rev):
         """Raise unless species, neighbours and reverses index what they should."""
@@ -468,29 +470,22 @@ class CpuModel:
 
 def reverse_pairs(i, j, S):
     """The reverse (j, i, -S) of every pair, and which pairs have one (rounding can leave a
-    pair on one side of the cutoff only)."""
-    S = np.asarray(S, np.int64)
-    n, b = int(max(i.max(initial=0), j.max(initial=0))) + 1, 2 * int(np.abs(S).max(initial=0)) + 1
-    if n * n * b ** 3 <= 2 ** 63:                       # (i, j, S) fits one int64 key
-        def key(a, c, s):
-            return (((np.asarray(a, np.int64) * n + c) * b + s[:, 0]) * b + s[:, 1]) * b + s[:, 2] + (b ** 3 - 1) // 2
-        kf = key(i, j, S)
-        of = np.argsort(kf)
-        kf, kr = kf[of], key(j, i, -S)
-        at = np.minimum(np.searchsorted(kf, kr), max(len(kf) - 1, 0))
-        ok = kf[at] == kr
-        return np.where(ok, of[at], -1), ok
-    kf = np.stack([i, j, S[:, 0], S[:, 1], S[:, 2]]).astype(np.int64)
-    kr = np.stack([j, i, -S[:, 0], -S[:, 1], -S[:, 2]]).astype(np.int64)
-    of, orr = np.lexsort(kf[::-1]), np.lexsort(kr[::-1])
-    rev = np.full(len(i), -1, np.int64)
-    if np.array_equal(kf[:, of], kr[:, orr]):
-        rev[orr] = of
-        return rev, np.ones(len(i), bool)
-    index = {tuple(k): c for c, k in enumerate(kf.T)}
-    for c, k in enumerate(kr.T):
-        rev[c] = index.get(tuple(k), -1)
+    pair on one side of the cutoff only).  The pairs are sorted by i."""
+    j, S = np.ascontiguousarray(j, np.int32), np.ascontiguousarray(S, np.int32)
+    n = int(max(i.max(initial=0), j.max(initial=0))) + 1
+    off = np.concatenate([[0], np.cumsum(np.bincount(i, minlength=n))])
+    rev = np.empty(len(j), np.int64)
+    lib = next(iter(_LIBS.values()), None) or _lib()       # any engine will do; _lib asks the compiler
+    lib.vv_reverse_pairs(n, off.ctypes.data, j.ctypes.data, S.ctypes.data, rev.ctypes.data)
     return rev, rev >= 0
+
+
+def shift_vectors(S, cell):
+    """S @ cell in blocks too small for BLAS threads, which would take the engine's cores."""
+    out = np.empty(S.shape)
+    for k in range(0, len(S), 1024):
+        np.matmul(S[k:k + 1024], cell, out=out[k:k + 1024])
+    return out
 
 
 class CpuCalculator(VerletCalculator):
@@ -536,7 +531,7 @@ class CpuCalculator(VerletCalculator):
         off = np.zeros(n + 1, np.int64)
         np.cumsum(np.bincount(i, minlength=n), out=off[1:])
         args = (np.ascontiguousarray(nl["mu"], np.int32), off, np.ascontiguousarray(j, np.int32),
-                np.ascontiguousarray(S @ nl["cell"], np.float64), np.ascontiguousarray(rev, np.int32))
+                shift_vectors(S, nl["cell"]), np.ascontiguousarray(rev, np.int32))
         self.model.check_pairs(args[0], off, args[2], args[4])
         near = close_pairs(pos, off, args[2], args[3], MIN_DISTANCE + nl["skin"])   # list is rebuilt before relative motion reaches skin
         st = dict(n=n, near=near, numbers=atoms.numbers.copy(), pbc=nl["pbc"], cell=nl["cell"], h0=nl["cell"], S=S,
@@ -549,7 +544,7 @@ class CpuCalculator(VerletCalculator):
 
     def _set_cell(self, st, h):
         st.update(cell=h.copy(), vol=abs(float(np.linalg.det(h))),
-                  args=st["args"][:3] + (st["S"] @ h,) + st["args"][4:])
+                  args=st["args"][:3] + (shift_vectors(st["S"], h),) + st["args"][4:])
 
     def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
         got = None if atoms is None else self._state_of(atoms)
@@ -564,16 +559,10 @@ class CpuCalculator(VerletCalculator):
             atoms = self.atoms
         else:
             check_finite(atoms.positions)
-            s = self._snap
-            if (s is not None and len(s) == len(atoms) and np.array_equal(s.numbers, atoms.numbers)
-                    and np.array_equal(s.cell.array, atoms.cell.array) and np.array_equal(s.pbc, atoms.pbc)):
-                s.positions[:] = atoms.positions
-            else:
-                s = self._snap = atoms.copy()
-            self.atoms = s
+            self._snapshot(atoms)
         self._refresh(atoms)
         st, h = self._nl, atoms.cell.array
-        if not np.array_equal(st["cell"], h):
+        if not _same_small(st["cell"], h):
             self._set_cell(st, h)
         st["pos"][:] = atoms.positions
         e, e_atom, forces, vir, nb = self.model.compute(st["pos"], *st["args"], n_threads=self.n_threads,

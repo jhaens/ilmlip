@@ -187,6 +187,17 @@
       return {x: new Float32Array(m.HEAPU8.buffer, xp, n * nf), species: p.mu, n, nfeat: nf};
     }
 
+    // features() without x and the last layer, for when x comes from elsewhere (the GPU): finish() computes
+    // that layer anyway. Returns {species, n}; call finish(hs, gx) next.
+    prepare(inp) {
+      const m = this.m, p = this._load(inp), n = p.n;
+      const rc = m['_vv_prepare_' + this.t](this.h, n, p.pos, p.mu_, p.off, p.cj, p.csh, p.rev, this._nthreads(n),
+        this.err, 4096);
+      if (rc) throw new Error('engine: ' + this._message());
+      this.pending = {p, nf: this.nfeat, threads: this._nthreads(n)};
+      return {species: p.mu, n};
+    }
+
     finish(hs, gx) {
       const pd = this.pending, m = this.m;
       if (!pd) throw new Error('engine: finish() without features()');

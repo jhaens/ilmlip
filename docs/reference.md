@@ -46,7 +46,7 @@ atoms.calc = load_calculator("OAM-S-omat", dispersion="d3")   # plus Grimme's D3
 | `skin` | neighbour-list skin in Å: larger means fewer rebuilds and more pairs; widened up to 2x when the host cannot keep up. JAX, C++ | `1.5` |
 | `async_rebuild` | rebuild the neighbour list in a background thread. JAX, C++ | `True` |
 | `background_compile` | compile the next neighbour-table width in a background thread. JAX | on a GPU |
-| `neighbour_list` | where MD rebuilds the list: `"host"` (vesin, in a background thread) or `"device"` (a cell list on the GPU, no host round trip; the host still builds the first list of a structure and takes over when the device list outgrows its sizes, runs out of memory, an atom moves more than half the skin, or the system runs in chunks). JAX | `"host"` |
+| `neighbour_list` | where MD rebuilds the list: `"host"` (vesin, in a background thread), `"device"` (a cell list on the GPU, no host round trip; the host still builds the first list of a structure and takes over when the device list outgrows its sizes, runs out of memory, an atom moves more than half the skin, or the system runs in chunks) or `"auto"` (device on a GPU). JAX | `"auto"` |
 | `chunk_atoms` | evaluate large systems in chunks with a halo, with the same result: `"auto"` (above 100,000 atoms, when one call would not fit), atoms per chunk, or `None`. Needs the fused kernels. JAX | `"auto"` |
 | `spatial_order` | sort the atoms along a space-filling curve inside a step (results stay in the order of the Atoms). `"auto"`: on until the calculator has seen three different structures, so that many single points do not each compile a step; or `True`, `False`. JAX | `"auto"` |
 
@@ -536,7 +536,9 @@ More in the docs of [wandb leet](https://docs.wandb.ai/models/ref/cli/wandb-leet
 | `ILMLIP_BUILD` | where the C++ engine is compiled to. Default: `build/` of a writable clone, else `$XDG_CACHE_HOME/ilmlip/build` (`~/.cache/ilmlip/build`) |
 | `ILMLIP_BUILD_TIMEOUT` | seconds the C++ engine's compiler may run, and a build lock held by another process may be waited for (positive number, default 1800) |
 | `ILMLIP_CPU_BLOCK` | atoms per readout block of the C++ engine, rounded to a multiple of 6 in 6 … 504 (tuning; default 48, or 96 for wide readouts) |
-| `ILMLIP_JAX_EDGE_GROUP` | JAX engine, fused kernels (tuning): bonds of an atom that the bond-sum kernel handles together. Default: 4 for models with up to 16 message channels (`n_message`), else 2; a positive integer overrides it. With the fused kernels, neighbour-table widths are multiples of 4 when it is unset, and of the given value when that is above 2. The results do not change |
+| `ILMLIP_CACHE_DIR` | JAX engine: where compiled code is kept between processes (default `~/.cache/ilmlip`), in folders readable by you only. `off` keeps nothing. A folder that cannot be made is skipped |
+| `ILMLIP_JAX_CACHE` | `1`: keep JAX's compiled programs, in the `jax` folder of `ILMLIP_CACHE_DIR`, at most 2 GiB. A `jax_compilation_cache_dir` you set yourself (or `JAX_COMPILATION_CACHE_DIR`) stays as it is. Default: off |
+| `ILMLIP_JAX_EDGE_GROUP` | JAX engine, fused kernels (tuning): bonds of an atom that the bond-sum kernel handles together. Default: 4 for the first layer and for models with up to 16 message channels (`n_message`), else 2; a positive integer overrides it. With the fused kernels, neighbour-table widths are multiples of 4 when it is unset, and of the given value when that is above 2. The results do not change |
 | `ILMLIP_JAX_HOST_MEMORY` | JAX engine: the compiled step writes its result to pinned host memory instead of copying it afterwards. Default: on for a GPU, off for a CPU; `off` or `0` switches it off, `out` switches it on, `io` also reads the positions from host memory |
 | `CXX` | the compiler of the C++ engine (default `g++`, then `c++`) |
 | `OMP_NUM_THREADS` | threads of the C++ engine when `threads` is not given |

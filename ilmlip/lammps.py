@@ -31,7 +31,7 @@ import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 
-from .jax_md import (_cast, _core_switch, _energy_fns, _method, _pair_tables, _zbl_pairs,  # noqa: E402
+from .jax_md import (_cast, _core_switch, _energy_fns, _method, _pair_tables, _start_backend, _zbl_pairs,  # noqa: E402
                      fused_unavailable, tables, warn_fused_unavailable)
 from .model import DTYPES  # noqa: E402
 from .verlet import check_energy, padded_size  # noqa: E402
@@ -175,6 +175,7 @@ class ILMlipMLIAP(MLIAPUnified):
     def _build(self, kernels):
         if self.dtype == "float64":
             jax.config.update("jax_enable_x64", True)
+        _start_backend()                 # sets up the disk caches before the first compile
         dt = jnp.dtype(self.dtype)
         T = _cast(self.tables, np.dtype(self.dtype))
         T["readout"] = [(jnp.asarray(w, dt), jnp.asarray(b, dt), act) for w, b, act in self.tables["readout"]]

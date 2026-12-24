@@ -30,8 +30,18 @@ const modelCache = new Map();
 // run to the CPU engine for good, with a note. See docs/wasm/WEBGPU.md.
 // The neighbour list can also be built on the device (gpu_nl.js) when the readout runs there and the list
 // wins the timing: gpu.nl.use. Then the CPU arrays are cached between rebuilds and read back only on a rebuild.
+// GPU features (gpu_features.js/gpu_features_kernels.js): an optional
+// replacement for self.engine.features(inp) that runs the whole forward feature pipeline (geometry,
+// radial tables, layer-0 density, products, the one message-passing layer with back-flow, gate,
+// Gram + bispectrum) on the device instead of WASM. Built alongside gpu.ro in gpuSetup() from the
+// same model bytes; gpu.feat.ok is false (and gpuStep() falls back to self.engine.features(inp))
+// whenever the model's feature pipeline cannot be parsed/built, or the chain's feature width does
+// not match self.engine.nfeat, or a GPU feature kernel throws at runtime (device lost, adapter
+// limits too low, etc. -- disabled for good until the next model/device setup, same policy as a
+// gpu.ro failure). See gpu_features_kernels.js's header for what the chain computes and why it
+// needs a higher maxStorageBuffersPerShaderStage than the default (requested below).
 const gpu = {force: false, want: false, on: false, dev: null, ro: null, roFor: null, key: '', use: false, timeoutMs: 20000,
-  nlOn: true, nl: {obj: null, use: false, rebuilds: 0}};
+  nlOn: true, nl: {obj: null, use: false, rebuilds: 0}, feat: {ok: false, fk: null, reason: 'not set up'}};
 
 // ?test=1 on the worker URL (the GPU tests) switches on the debug message and exposes the state
 const TEST = /[?&]test=1/.test(self.location.search);
@@ -48,6 +58,10 @@ function gpuDropReadout() {
   try { if (ro) ro.destroy(); } catch (e) { /* device already gone */ }
   try { if (gpu.nl.obj) gpu.nl.obj.destroy(); } catch (e) { /* device already gone */ }
   gpu.nl.obj = null; gpu.nl.use = false;
+  // FeatureKernels has no destroy() (gpu_features_kernels.js) -- its buffers are reclaimed when
+  // gpu.dev itself is destroyed/lost (gpuReset()/the device's `lost` handler below); dropping the
+  // reference here only stops it from being reused across models/devices.
+  gpu.feat = {ok: false, fk: null, reason: 'dropped'};
 }
 function gpuReset() {
   gpuDropReadout();
@@ -68,9 +82,19 @@ async function gpuSetup() {
   if (!gpu.dev) {
     const info = await self.IlmlipGpu.detect();
     if (!info.ok) throw new Error(info.reason);
-    gpu.dev = await info.adapter.requestDevice();
+    // the feature pipeline's message-passing kernel binds more storage buffers per stage than the
+    // default limit (8) guarantees (gpu_features_kernels.js's header explains why); ask for the
+    // adapter's own maximum so that kernel's pipeline creation does not fail on capable hardware,
+    // but fall back to the plain (default-limits) device if the adapter or browser rejects that --
+    // the readout alone never needed it, so this must never break the existing GPU readout path.
+    const a = info.adapter;
+    try {
+      gpu.dev = await a.requestDevice({requiredLimits: {maxStorageBuffersPerShaderStage: a.limits.maxStorageBuffersPerShaderStage}});
+    } catch (e) {
+      gpu.dev = await a.requestDevice();
+    }
     const dev = gpu.dev;
-    dev.lost.then((i) => { if (gpu.dev === dev) { gpu.dev = null; gpu.ro = null; gpu.roFor = null; gpu.key = ''; gpu.nl.obj = null; gpu.nl.use = false; gpuNote('GPU lost (' + (i.message || i.reason) + '), using the CPU', true); } });
+    dev.lost.then((i) => { if (gpu.dev === dev) { gpu.dev = null; gpu.ro = null; gpu.roFor = null; gpu.key = ''; gpu.nl.obj = null; gpu.nl.use = false; gpu.feat = {ok: false, fk: null, reason: 'GPU lost'}; gpuNote('GPU lost (' + (i.message || i.reason) + '), using the CPU', true); } });
   }
   const ro = self.IlmlipGpu.parseReadout(self.engineBytes);
   const lim = gpu.dev.limits;
@@ -79,6 +103,23 @@ async function gpuSetup() {
   gpuDropReadout();
   gpu.ro = await self.IlmlipGpu.Readout.create(gpu.dev, ro);
   gpu.roFor = self.engineBytes;
+  await gpuFeaturesSetup();
+}
+
+// builds the on-device forward feature pipeline for the current model; on any failure leaves
+// gpu.feat.ok false (with a reason) so gpuStep() falls back to self.engine.features(inp) -- never
+// throws, mirroring how a GPU neighbour-list failure falls back to the CPU list rather than failing
+// the whole GPU readout path.
+async function gpuFeaturesSetup() {
+  gpu.feat = {ok: false, fk: null, reason: 'not probed'};
+  try {
+    const model = self.IlmlipGpu.parseFeatureModel(self.engineBytes);
+    if (model.F !== self.engine.nfeat) throw new Error('feature pipeline does not match the engine');
+    const fk = await self.IlmlipGpu.FeatureKernels.create(gpu.dev, model);
+    gpu.feat = {ok: true, fk, reason: ''};
+  } catch (e) {
+    gpu.feat = {ok: false, fk: null, reason: String(e && e.message || e)};
+  }
 }
 
 // settles with p, or fails after gpu.timeoutMs (a hung device never settles)
@@ -88,10 +129,31 @@ async function guarded(p, what) {
   try { return await Promise.race([p, stuck]); } finally { clearTimeout(timer); }
 }
 
+// features on the GPU when available (see gpuFeaturesSetup()), else from engine.features(inp). With the GPU's x,
+// engine.prepare(inp) does the setup finish() needs. finish() recomputes x on the CPU for its backward pass;
+// calibrate() checks that the two agree closely enough and disables the GPU path if not.
+async function gpuFeatures(inp) {
+  if (gpu.feat.ok) {
+    try {
+      const mu = inp.species || self.engine.indices(inp.numbers);
+      const nb = inp.neighbors;
+      const a = {pos: inp.positions, mu, off: nb.off, cj: nb.cj, csh: nb.csh};
+      const r = await gpu.feat.fk.computeFeatures(a);
+      const x = await gpu.feat.fk.readBuffer(r.x, r.n * r.F * 4);
+      const p = self.engine.prepare({...inp, species: mu});
+      return {x, species: p.species, n: p.n};
+    } catch (e) {
+      gpu.feat = {ok: false, fk: gpu.feat.fk, reason: 'GPU features failed (' + String(e && e.message || e).split('\n')[0] + '), using the CPU features'};
+    }
+  }
+  const f = self.engine.features(inp);
+  return {x: f.x.slice(), species: f.species, n: f.n};
+}
+
 // post: records the list's displacement check next to the readout; null when it asks for a rebuild
 async function gpuStep(inp, post) {
-  const f = self.engine.features(inp);
-  const x = f.x.slice();
+  const f = await gpuFeatures(inp);
+  const x = f.x;
   const r = await guarded(gpu.ro.run(x, f.species, f.n, post), 'GPU step');
   if (post && r.flag) return null;
   const out = self.engine.finish(r.hs, r.gx);
@@ -358,9 +420,32 @@ async function exists(url) {
   try { const r = await fetch(url, {method: 'HEAD'}); return r.ok; } catch (e) { return false; }
 }
 
+// None of this needs Python, so it runs alongside the Pyodide/ASE loading below.
+function startIndependentLoads(base) {
+  const pyFiles = Promise.all(PY_FILES.map((f) => fetch(base + 'py/' + f).then((r) => {
+    if (!r.ok) throw new Error('cannot fetch py/' + f);
+    return r.text();
+  })));
+  const manifest = fetch(base + 'models/manifest.json').then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  const nlWasm = exists(base + 'engine/ilmlip_nl.wasm');
+  importScripts(base + 'gpu.js', base + 'gpu_nl.js', base + 'gpu_features.js', base + 'gpu_features_kernels.js');
+  const gpu = self.IlmlipGpu.detect().catch((e) => ({ok: false, reason: String(e && e.message || e)}));
+  const engine = (async () => {
+    const [apiOk, wasmOk] = await Promise.all([
+      exists(base + 'engine/ilmlip_engine_api.js'), exists(base + 'engine/ilmlip_engine' + RS + '.wasm')]);
+    if (!(apiOk && wasmOk)) return {ok: false};
+    importScripts(base + 'engine/ilmlip_engine' + RS + '.js', base + 'engine/ilmlip_engine_api.js');
+    const mt = typeof SharedArrayBuffer !== 'undefined' && self.crossOriginIsolated === true &&
+      await exists(base + 'engine/ilmlip_engine_mt' + RS + '.wasm');
+    return {ok: true, mtOk: mt};
+  })();
+  return {pyFiles, manifest, nlWasm, gpu, engine};
+}
+
 async function init(msg) {
   base = msg.base.endsWith('/') ? msg.base : msg.base + '/';
   const t0 = performance.now();
+  const indep = startIndependentLoads(base);
   status('pyodide', 'Loading Pyodide', 0.05);
   importScripts(PYODIDE + 'pyodide.js');
   py = await loadPyodide({indexURL: PYODIDE});
@@ -374,38 +459,28 @@ async function init(msg) {
   status('packages', 'Loading the Python modules', 0.8);
   py.FS.mkdirTree('/pg/playground');
   py.FS.writeFile('/pg/playground/__init__.py', '');
-  for (const f of PY_FILES) {
-    const r = await fetch(base + 'py/' + f);
-    if (!r.ok) throw new Error('cannot fetch py/' + f);
-    py.FS.writeFile('/pg/playground/' + f, await r.text());
-  }
+  const pyTexts = await indep.pyFiles;
+  PY_FILES.forEach((f, i) => py.FS.writeFile('/pg/playground/' + f, pyTexts[i]));
   py.runPython("import sys; sys.path.insert(0, '/pg')");
   R = py.pyimport('playground.runner');
   R.attach(py.pyimport('js'));
-  engineApi = await exists(base + 'engine/ilmlip_engine_api.js') && await exists(base + 'engine/ilmlip_engine' + RS + '.wasm');
+  const eng = await indep.engine;
+  engineApi = eng.ok;
   if (engineApi) {
     status('engine', 'Loading the engine', 0.9);
-    importScripts(base + 'engine/ilmlip_engine' + RS + '.js', base + 'engine/ilmlip_engine_api.js');
-    mtOk = typeof SharedArrayBuffer !== 'undefined' && self.crossOriginIsolated === true &&
-      await exists(base + 'engine/ilmlip_engine_mt' + RS + '.wasm');
-    try {
-      const r = await fetch(base + 'models/manifest.json');
-      const j = r.ok ? await r.json() : null;
-      manifest = j && j.models;
-      advanced = (j && j.advanced) || {};
-    } catch (e) { manifest = null; }
-    demo = !manifest;
+    mtOk = !!eng.mtOk;
+    const j = await indep.manifest;
+    manifest = j && j.models;
+    advanced = (j && j.advanced) || {};
   }
-  if (engineApi && await exists(base + 'engine/ilmlip_nl.wasm')) {
+  demo = !manifest;
+  if (engineApi && await indep.nlWasm) {
     try {
       importScripts(base + 'engine/ilmlip_nl.js', base + 'engine/ilmlip_nl_api.js');
       self.nl = await IlmlipNl.create({locateFile: (f) => base + 'engine/' + f});
     } catch (e) { self.nl = null; }
   }
-  try {
-    importScripts(base + 'gpu.js', base + 'gpu_nl.js');
-    gpuInfo = await self.IlmlipGpu.detect();
-  } catch (e) { gpuInfo = {ok: false, reason: String(e && e.message || e)}; }
+  gpuInfo = await indep.gpu;
   status('ready', demo ? 'Ready (demo mode: EMT calculator, the ILMlip engine is not installed)' : 'Ready',
          1);
   return {demo, seconds: (performance.now() - t0) / 1000, ase: ASE, threads: mtOk && !demo,
