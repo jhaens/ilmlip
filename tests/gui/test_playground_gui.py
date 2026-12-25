@@ -840,6 +840,7 @@ def test_move_modifiers_and_right_pan(main, mod):
     page.mouse.move(x0 + 50, y0 + 8, steps=4)
     page.mouse.up(button="right")
     page.keyboard.up("Control")
+    page.wait_for_function("window.__pg.undo?.length === 2", timeout=30000)  # the reload rounds the positions
     p2 = page.evaluate("window.__pg.viewer.project(0)")
     assert abs(p2[0] - p1[0] - 20) < 3, (p1, p2)
     # a plain right drag pans: the selection does not move in space, the view does
