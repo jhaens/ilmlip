@@ -756,7 +756,7 @@ wheels = [
 
 [[package]]
 name = "cuequivariance-jax"
-version = "0.14.0"
+version = "0.14.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cuequivariance" },
@@ -764,9 +764,9 @@ dependencies = [
     { name = "jax" },
     { name = "packaging" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/16/0e/9338feed5cd32f05353d2bcf3f0d675ac908507cbd3187dca267a8ced3bd/cuequivariance_jax-0.14.0.tar.gz", hash = "sha256:c119634a3053165cc639626cb17550d40a9e6b05c6e4c752e3197684e6fdb74e", size = 219863, upload-time = "2026-11-25T03:50:01.221Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8d/c6/87884978d21f4fba538a0be1af99467bd7cc285d0606336fc54bb576b08a/cuequivariance_jax-0.14.1.tar.gz", hash = "sha256:2a690f6673ef3ada103485b916545bce2da1cce89579595c6ea05125831e09a5", size = 219861, upload-time = "2026-12-17T23:06:49.489Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ce/4d/6c51ce073d3db52378d6b7b9d3d536458ff4a049b69922c51bbdbd8946ed/cuequivariance_jax-0.14.0-py3-none-any.whl", hash = "sha256:25a53a73990e715b0982f36161a7f4c2fce440da4bab1782b840b7afef1515ac", size = 209407, upload-time = "2026-11-25T03:50:00.132Z" },
+    { url = "https://files.pythonhosted.org/packages/41/c4/f7b7ae418e25b21f36a71a98e90ef1fa0ba8814e675f063482a79c9ec2d0/cuequivariance_jax-0.14.1-py3-none-any.whl", hash = "sha256:f802099e3cadc743364ad01c836ae8d396fc2dcb4bf76d1b2fd831cb55ebe9a2", size = 209407, upload-time = "2026-12-17T23:06:47.961Z" },
 ]
 
 [[package]]
