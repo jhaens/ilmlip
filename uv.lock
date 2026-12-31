@@ -816,14 +816,14 @@ wheels = [
 
 [[package]]
 name = "cuequivariance-torch"
-version = "0.14.0"
+version = "0.14.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cuequivariance" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/13/73/eda3cd743f99c82ad628ae8e3cebede9396de3495bc4693db41fc4671e1f/cuequivariance_torch-0.14.0.tar.gz", hash = "sha256:4539bf8bcad47d584ba9b9c073b5285feae0b49cc81ceb4580f0113d687cac77", size = 175104, upload-time = "2026-11-25T03:50:03.788Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9c/7f/cf8daced94dbd5b0c0e91fb2d8c24a57f3190e4e6de710ba0cb1e4ee574d/cuequivariance_torch-0.14.1.tar.gz", hash = "sha256:7ec9366bf807c3de2af12ae8f8b6dd99fd4f8c14a67877ffa8468f90e493b70e", size = 178580, upload-time = "2026-12-17T23:06:52.412Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6c/41/b7349097181e227a37906e8fee98b1bbf61d0b5a430ac6bca017d29b5528/cuequivariance_torch-0.14.0-py3-none-any.whl", hash = "sha256:6ca98a135460874b6e8d9ee0927cd06a9afa7c792a2ae0585d98de8e8201f2c5", size = 188420, upload-time = "2026-11-25T03:50:02.674Z" },
+    { url = "https://files.pythonhosted.org/packages/82/21/0f6a6e0b54999b3290e0bf6e6e8159a239224a80b92d32146bf9488baff3/cuequivariance_torch-0.14.1-py3-none-any.whl", hash = "sha256:e17c1cbb379bc4fcc905ffd6fa3f0d54e2623e94c8d062c317e2951ef27d1f25", size = 188920, upload-time = "2026-12-17T23:06:51.117Z" },
 ]
 
 [[package]]
