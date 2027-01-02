@@ -846,22 +846,25 @@ def test_pair_tables_in_numpy_equal_the_compiled_ones(dtype, species):
         np.testing.assert_allclose(a, b, rtol=0, atol=20 * np.finfo(dtype).eps * max(1.0, np.abs(b).max()))
 
 
-def test_jax_cache_is_opt_in(monkeypatch, tmp_path):
+def test_jax_cache_defaults_to_gpus_only(monkeypatch, tmp_path):
     names = ("jax_compilation_cache_dir", "jax_compilation_cache_max_size")
     before = [getattr(jax.config, n) for n in names]
     monkeypatch.setenv("ILMLIP_CACHE_DIR", str(tmp_path))
     kernels = os.environ.get("CUEQUIVARIANCE_OPS_NVRTC_CACHE_DIR")
     try:
         jax.config.update(names[0], None)
-        monkeypatch.setattr(jax_md, "_JAX_CACHE", False)
-        jax_md._disk_caches()
-        assert jax.config.jax_compilation_cache_dir is None
-        monkeypatch.setattr(jax_md, "_JAX_CACHE", True)
-        jax_md._disk_caches()
-        assert jax.config.jax_compilation_cache_dir == str(tmp_path / "jax")
-        assert jax.config.jax_compilation_cache_max_size == 2 << 30
+        for value, backend in (("0", "gpu"), ("", "cpu")):
+            monkeypatch.setattr(jax_md, "_JAX_CACHE", value)
+            jax_md._disk_caches(backend)
+            assert jax.config.jax_compilation_cache_dir is None
+        for value, backend in (("", "gpu"), ("1", "cpu")):
+            jax.config.update(names[0], None)
+            monkeypatch.setattr(jax_md, "_JAX_CACHE", value)
+            jax_md._disk_caches(backend)
+            assert jax.config.jax_compilation_cache_dir == str(tmp_path / "jax")
+        assert jax.config.jax_compilation_cache_max_size == 8 << 30
         jax.config.update(names[0], "mine")
-        jax_md._disk_caches()
+        jax_md._disk_caches("gpu")
         assert jax.config.jax_compilation_cache_dir == "mine"
         assert os.environ.get("CUEQUIVARIANCE_OPS_NVRTC_CACHE_DIR") == kernels
     finally:
