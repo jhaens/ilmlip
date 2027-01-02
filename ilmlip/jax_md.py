@@ -33,8 +33,8 @@ _PAIR_MATMUL = 4             # up to this many species pairs: layer 0 as matrix 
 _ELEMENTWISE = 4096          # layer 0 of one species: elementwise up to this many weights (more take XLA minutes)
 _MAX_PAIR_TABLES = 256       # sets of species whose pair tables a model keeps on the device
 _HOST_PAIR_SPECIES = 16      # up to this many (padded) species the pair tables are built in numpy: no compile
-# JAX's persistent compilation cache under the ilmlip cache folder (_disk_caches)
-_JAX_CACHE = os.environ.get("ILMLIP_JAX_CACHE", "") == "1"
+# JAX's persistent compilation cache under the ilmlip cache folder (_disk_caches): "1" on, "0" off, unset on GPUs
+_JAX_CACHE = os.environ.get("ILMLIP_JAX_CACHE", "")
 _EXPAND_PATHS = 512          # c2 is written into a product stack of at most this many paths
 _MERGE_CHANNELS = 4          # channel classes of layer 0 share one polynomial from this common divisor on
 # "out": the packed result of a step goes to pinned host memory, "io": the positions are read from there
@@ -528,22 +528,24 @@ def _cache_folder(name):
     return str(path)
 
 
-def _disk_caches():
-    """JAX's programs kept between processes, with ILMLIP_JAX_CACHE=1.  What the user has set stays.
+def _disk_caches(backend):
+    """JAX's programs kept between processes: on GPUs unless ILMLIP_JAX_CACHE=0, elsewhere with =1 (CPU code
+    from a shared folder may not run on another node's CPU).  What the user has set stays.
     cuEquivariance's kernel cache is not switched on: processes filling it at once leave it broken."""
-    if _JAX_CACHE and jax.config.jax_compilation_cache_dir is None:
+    on = _JAX_CACHE == "1" or (_JAX_CACHE != "0" and backend == "gpu")
+    if on and jax.config.jax_compilation_cache_dir is None:
         path = _cache_folder("jax")
         if path:
             jax.config.update("jax_compilation_cache_dir", path)
             if jax.config.jax_compilation_cache_max_size == -1:
-                jax.config.update("jax_compilation_cache_max_size", 2 << 30)
+                jax.config.update("jax_compilation_cache_max_size", 8 << 30)    # ROCm programs reach 71 MB each
 
 
 def _start_backend():
     # cuEquivariance's library links against the CUDA libraries JAX loads when its
     # backend starts: import it after this
     backend = jax.default_backend()
-    _disk_caches()
+    _disk_caches(backend)
     return backend
 
 

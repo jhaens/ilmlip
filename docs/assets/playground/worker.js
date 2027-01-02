@@ -15,7 +15,9 @@ if (pool) importScripts(new URL('engine/ilmlip_engine_mt' + RS + '.js', self.loc
 
 const PYODIDE = 'https://cdn.jsdelivr.net/pyodide/v0.28.3/full/';
 const ASE = 'ase==3.30.0';
-const PY_FILES = ['ilmlip_web.py', 'io.py', 'vibes.py', 'eosfit.py', 'phonons.py', 'elastic.py', 'runner.py', 'tasks.py', 'ptconvert.py'];
+const TIDYNAMICS = 'tidynamics==1.1.2';
+const V = self.location.search;     // the build's version: fetch its files, not cached older ones
+const PY_FILES = ['ilmlip_web.py', 'io.py', 'vibes.py', 'eosfit.py', 'phonons.py', 'elastic.py', 'analysis.py', 'prfo.py', 'runner.py', 'tasks.py', 'ptconvert.py'];
 
 let base = '', py = null, R = null, manifest = null, advanced = {}, demo = true, engineApi = false;
 let busy = false, threads = 0, mtOk = false;
@@ -422,13 +424,13 @@ async function exists(url) {
 
 // None of this needs Python, so it runs alongside the Pyodide/ASE loading below.
 function startIndependentLoads(base) {
-  const pyFiles = Promise.all(PY_FILES.map((f) => fetch(base + 'py/' + f).then((r) => {
+  const pyFiles = Promise.all(PY_FILES.map((f) => fetch(base + 'py/' + f + V).then((r) => {
     if (!r.ok) throw new Error('cannot fetch py/' + f);
     return r.text();
   })));
   const manifest = fetch(base + 'models/manifest.json').then((r) => (r.ok ? r.json() : null)).catch(() => null);
   const nlWasm = exists(base + 'engine/ilmlip_nl.wasm');
-  importScripts(base + 'gpu.js', base + 'gpu_nl.js', base + 'gpu_features.js', base + 'gpu_features_kernels.js');
+  importScripts(...['gpu.js', 'gpu_nl.js', 'gpu_features.js', 'gpu_features_kernels.js'].map((f) => base + f + V));
   const gpu = self.IlmlipGpu.detect().catch((e) => ({ok: false, reason: String(e && e.message || e)}));
   const engine = (async () => {
     const [apiOk, wasmOk] = await Promise.all([
@@ -568,7 +570,7 @@ const handlers = {
   },
   structure: async (msg) => {
     let payload = msg.spec || {};
-    if (msg.source === 'file') payload = {name: msg.name, bytes: toBytes(msg)};
+    if (msg.source === 'file') payload = {name: msg.name, bytes: toBytes(msg), repeat: msg.repeat};
     const pp = py.toPy(payload);
     try { return plain(R.structure(msg.source, pp, msg.role || 'main')); } finally { pp.destroy(); }
   },
@@ -576,8 +578,12 @@ const handlers = {
     const pp = py.toPy(msg.params || {});
     try { return R.template(msg.task, pp); } finally { pp.destroy(); }
   },
-  export_script: async (msg) => R.export_script(msg.fmt, msg.code, msg.model ?? undefined, msg.charge ?? undefined, msg.spin ?? undefined, msg.start, msg.title, msg.image ?? undefined, msg.page ?? undefined),
-  call: async (msg) => R.call(msg.fn, msg.args || []),
+  export_script: async (msg) => R.export_script(msg.fmt, msg.code, msg.model ?? undefined, msg.charge ?? undefined, msg.spin ?? undefined, msg.start, msg.title, msg.image ?? undefined, msg.page ?? undefined, msg.page_note || undefined),
+  call: async (msg) => {
+    // MSD and autocorrelations: tidynamics is installed when they are first asked for
+    if (msg.fn === 'analyse') await py.runPythonAsync(`import micropip\nawait micropip.install('${TIDYNAMICS}', deps=False)`);
+    return R.call(msg.fn, msg.args || []);
+  },
   run: async (msg) => {
     R.set_stop(false);
     gpu.runSteps = +(/\bdyn\.(?:irun|run)\(\s*(\d+)/.exec(msg.code) || [])[1] || 0;
@@ -588,7 +594,7 @@ const handlers = {
     }
     await py.loadPackagesFromImports(msg.code, {messageCallback: () => {}});
     status('run', 'Running', null);
-    const v = plain(await R.run(msg.code));
+    const v = plain(await R.run(msg.code, msg.record !== false));
     status('ready', 'Ready', 1);
     if (!v.ok) throw Object.assign(new Error(v.error), {missing: v.missing});
     return v;

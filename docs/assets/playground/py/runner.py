@@ -7,12 +7,15 @@ import traceback
 import numpy as np
 from ase import units
 from ase.calculators.singlepoint import SinglePointCalculator
+from ase.constraints import FixAtoms
 
-from . import eosfit, elastic, phonons
+from . import analysis, eosfit, elastic, phonons
 from . import io as pgio
 from . import vibes
+from .prfo import fd_hessian, prfo
 
 ATOM_FRAMES = 2_000_000     # stored trajectory budget in atom-frames; later frames are shown, not stored
+VIEW_FRAMES = 500           # frames of a finished run on the slider
 SERIES = ("epot", "ekin", "etot", "temperature", "fmax", "volume", "pressure_GPa")
 
 
@@ -36,8 +39,11 @@ class State:
     total = None
     time_ps = None
     vib = None
+    rec = None
     held = None
     warned = False
+    first = 0           # where the frames of this run start in `frames`
+    last_stored = None  # the latest frame sent, if it belongs to the trajectory
 
 
 S = State()
@@ -65,6 +71,7 @@ def log(text, level="info"):
 
 def set_atoms(atoms, images=None):
     S.atoms, S.original, S.images, S.frames = atoms, atoms.copy(), list(images or []), []
+    S.rec = None
     S.charge, S.spin = int(atoms.info.get("charge", S.charge)), int(atoms.info.get("spin", S.spin))
 
 
@@ -78,6 +85,12 @@ def frame_msg(atoms, props):
         f["forces"] = np.array(res["forces"], np.float64).ravel()
     if "stress" in res:
         f["stress"] = np.array(res["stress"], np.float64)
+    if "molecule" in atoms.arrays:
+        f["molecule"] = atoms.arrays["molecule"].astype(np.uint8)
+    fixed = [i for c in atoms.constraints if isinstance(c, FixAtoms) for i in c.get_indices()]
+    if fixed:      # the page writes it back into the structure it edits, links and exports
+        f["move_mask"] = np.ones(len(atoms), np.uint8)
+        f["move_mask"][fixed] = 0
     return f
 
 
@@ -124,6 +137,7 @@ def emit(atoms, store=True, atoms_per_step=None, total=None, **props):
             a = atoms.copy()
             a.calc = SinglePointCalculator(a, **{k: v for k, v in res.items()
                                                  if k in ("energy", "forces", "stress", "free_energy")})
+            a.page_props = p
             S.frames.append(a)
         elif len(S.frames) == limit:
             S.frames.append(None)
@@ -140,6 +154,7 @@ def emit(atoms, store=True, atoms_per_step=None, total=None, **props):
         p["band"] = [float(v) for v in p["band"]]
     now = time.monotonic()
     S.held = frame
+    S.last_stored = frame if store else None
     if now - S.last_frame > (0.1 if len(atoms) > 5000 else 0.033) or not store or props.get("final"):
         S.last_frame = now
         S.held = None
@@ -150,6 +165,26 @@ def emit(atoms, store=True, atoms_per_step=None, total=None, **props):
             post({"type": "status", "stage": "run", "progress": min(1.0, S.steps / S.total),
                   "text": f"Step {S.steps} of {int(S.total)}{rate}"})
         flush_series()
+
+
+def post_trajectory():
+    """After a run the slider gets evenly spaced saved frames, the last one included: what it shows must not depend
+    on how fast the run was (the frames sent while running do)."""
+    saved = [a for a in S.frames[S.first:] if a is not None]
+    if S.last_stored is None or len(saved) < 2:
+        return
+    n = len(saved[-1])
+    frames = [frame_msg(a, a.page_props) for a in thin(saved, min(VIEW_FRAMES, max(2, ATOM_FRAMES // n)))]
+    if S.frames[-1] is None:        # past the storage limit: the final state is still shown
+        frames[-1] = S.last_stored
+    post({"type": "trajectory", "frames": frames})
+
+
+def thin(items, most):
+    """Every k-th item and the last one, at most `most` in all."""
+    k = max(1, -(-(len(items) - 1) // (most - 1)))
+    picked = items[::k]
+    return picked if (len(items) - 1) % k == 0 else picked + [items[-1]]
 
 
 def flush_series():
@@ -243,15 +278,58 @@ def report_elastic(C, stress0=None, unconverged=0):
     post({"type": "elastic", "result": r})
 
 
-def report_saddle(energy, converged, steps, eigenvalues=None):
-    """Send the result of a dimer search to the page (message type 'saddle'): energy relative to the start (eV), the
-    converged flag, the step count and, when checked, the eigenvalues of the free-atom Hessian (eV/A^2)."""
+def report_saddle(energy, converged, steps, eigenvalues=None, atoms=None, free=None, hessian=None):
+    """Send the result of a saddle search to the page (message type 'saddle'): energy relative to the start (eV), the
+    converged flag, the step count and, when checked, the eigenvalues of the free-atom Hessian (eV/A^2). With that
+    Hessian and the indices of the free atoms, the most negative normal mode is kept for vib_frames(0)."""
     preparing()
     r = dict(energy=float(energy), converged=bool(converged), steps=int(steps), eigenvalues=None)
     if eigenvalues is not None:
         ev = np.asarray(eigenvalues, float)
         r.update(eigenvalues=ev[:6].tolist(), n_negative=int((ev < -0.01).sum()), n_modes=len(ev))
+        if hessian is not None and r["n_negative"]:
+            # mass-weighted; rigid motions are projected out only if no atom is fixed
+            energies, modes, _ = vibes.solve(atoms[free], hessian, rigid=len(free) == len(atoms))
+            full = np.zeros((1, len(atoms), 3))
+            full[0, free] = modes[0]        # the lowest comes first
+            S.vib = dict(atoms=atoms.copy(), modes=full)
+            r["imag_cm1"] = float(energies[0].imag / units.invcm)
     post({"type": "saddle", "result": r})
+
+
+def hessian_progress(done, total):
+    """Status line while a saddle search builds a finite-difference Hessian, one column at a time."""
+    now = time.monotonic()
+    if now - S.last_frame > 0.1 or done == total:
+        S.last_frame = now
+        post({"type": "status", "stage": "run", "progress": done / total, "text": f"Hessian: column {done} of {total}"})
+
+
+def report_adsorption(total, slab, molecule, converged=True):
+    """Send the adsorption energy (eV) and the three energies it comes from to the page (message type 'adsorption')."""
+    r = dict(e_ads=float(total - slab - molecule), total=float(total), slab=float(slab), molecule=float(molecule),
+             converged=bool(converged))
+    print(f"E_ads = {r['e_ads']:.4f} eV")
+    post({"type": "adsorption", "result": r})
+
+
+def recorder(atoms, dt_fs, steps):
+    """(callback, interval) that keep what the analysis of an MD run needs, independent of the log interval."""
+    if not S.keep:
+        return (lambda: None), 1
+    S.rec = analysis.Record(atoms, float(dt_fs), int(steps))
+    return S.rec, S.rec.stride
+
+
+def analyse(kind, skip_ps=0.0, a=None, b=None):
+    """One analysis of the recorded MD run: msd, vacf, rotation (elements a-b) or rdf (all pairs)."""
+    if S.rec is None:
+        raise ValueError("nothing was recorded: run molecular dynamics first")
+    if kind == "rotation":
+        return analysis.rotation(S.rec, a, b, skip_ps)
+    if kind == "rdf":
+        return analysis.rdf(S.rec, skip_ps)
+    return {"msd": analysis.msd, "vacf": analysis.vacf}[kind](S.rec, skip_ps)
 
 
 def vib_frames(mode, amplitude=0.5, n=12):
@@ -328,13 +406,16 @@ def apply_charge_spin():
         a.info["charge"], a.info["spin"] = S.charge, S.spin
 
 
-async def run(code):
+async def run(code, record=True):
     """Execute code; returns {ok, error?, stopped?, stats, time_ps}.  Globals: atoms, calc, images, emit,
-    make_calc, report_vibrations, report_eos, report_phonons, report_elastic, report_saddle, Phonons, primitive_cell."""
+    make_calc, report_vibrations, report_eos, report_phonons, report_elastic, report_saddle, report_adsorption, Phonons, primitive_cell,
+    prfo, fd_hessian, hessian_progress."""
     S.warned = False
     S.last_tick = S.t0 = time.monotonic()
     S.steps = S.emits = S.per_step = 0
-    S.total = S.time_ps = S.held = None
+    S.total = S.time_ps = S.held = S.rec = None
+    S.keep = bool(record)     # false: the page offers no analysis of this run
+    S.first, S.last_stored = len(S.frames), None
     try:
         apply_charge_spin()
         tree = ast.fix_missing_locations(_Ticker().visit(ast.parse(code, "<script>")))
@@ -345,7 +426,8 @@ async def run(code):
         return {"ok": False, "error": str(e)}
     g = {"__name__": "__main__", "atoms": S.atoms, "calc": S.calc, "images": S.images or [S.atoms], "set_view": set_view,
          "emit": emit, "make_calc": S.make_calc, "report_vibrations": report_vibrations, "report_eos": report_eos,
-         "report_phonons": report_phonons, "report_elastic": report_elastic, "report_saddle": report_saddle, "Phonons": phonons.Phonons, "primitive_cell": phonons.primitive_cell, "_tick": _tick}
+         "report_phonons": report_phonons, "report_elastic": report_elastic, "report_saddle": report_saddle,
+         "report_adsorption": report_adsorption, "recorder": recorder, "prfo": prfo, "fd_hessian": fd_hessian, "hessian_progress": hessian_progress, "Phonons": phonons.Phonons, "primitive_cell": phonons.primitive_cell, "_tick": _tick}
     try:
         r = eval(compiled, g)
         if r is not None:
@@ -363,7 +445,10 @@ async def run(code):
     if S.held is not None:
         post({"type": "frame", "frame": S.held, "time_ps": S.time_ps, "stats": stats()})
         S.held = None
+    post_trajectory()
     out.update(stats=stats(), time_ps=S.time_ps)
+    if S.rec is not None:
+        out["record"] = S.rec.summary()
     post({"type": "status", "stage": "run", "progress": 1.0 if out["ok"] and not out.get("stopped") else None,
           "text": f"{S.steps} steps in {out['stats']['wall_s']:.1f} s"})
     if isinstance(g.get("atoms"), type(S.atoms)):
@@ -414,6 +499,8 @@ def structure(source, payload, role="main"):
         frames = [atoms]
     elif source == "file":
         frames = pgio.read(payload["name"], payload["bytes"])
+        if payload.get("repeat"):
+            frames = [pgio.edit(frames[0], {"op": "repeat", "n": list(payload["repeat"])})]
     else:
         raise ValueError(f"unknown structure source {source!r}")
     atoms = frames[0]
@@ -442,7 +529,7 @@ def export_script(fmt, code, model, charge, spin, start, title, image=None, page
 
 def call(name, args=()):
     """Entry points the page may call through the worker message 'call'."""
-    fn = {"vib_frames": vib_frames, "set_charge_spin": set_charge_spin}.get(name)
+    fn = {"analyse": analyse, "vib_frames": vib_frames, "set_charge_spin": set_charge_spin}.get(name)
     if fn is None:
         raise ValueError(f"unknown call {name!r}")
     from pyodide.ffi import to_js

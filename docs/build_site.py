@@ -4,6 +4,7 @@ Copies docs/ and README.md, sets title and tags per page shell, writes the page 
 (markdown-it-py needed for rendering), nav.json and llms.txt.
 """
 import argparse
+import hashlib
 import html
 import json
 import re
@@ -199,12 +200,17 @@ def build(out):
     nav = json.loads((DOCS / "nav.json").read_text())
     nav["pages"] = [p for p in nav["pages"] if p["href"] == "@repo" or (DOCS / (p.get("md") or p["href"])).is_file()]
     nav["built"] = True
+    # scripts and styles carry a hash of the build, so a browser never mixes a cached file with a newer one;
+    # app.js passes it on to the worker, the viewer and the Python modules
+    assets = sorted(p for p in (out / "assets").rglob("*") if p.suffix in (".js", ".css", ".py"))
+    version = hashlib.sha1(b"".join(p.read_bytes() for p in assets)).hexdigest()[:10]
     descriptions = {}
     for page in sorted(DOCS.glob("*.html")):
         text = page.read_text()
         md_name = (re.search(r'data-md="([^"]+)"', text) or [None, None])[1]
         md = source(md_name).read_text() if md_name else ""
         title, desc, text = shell(text, md, md_name, static_nav(nav['pages']))
+        text = re.sub(r'((?:src|href)="assets/[^"?#]+\.(?:js|css))"', rf'\1?v={version}"', text)
         (out / page.name).write_text(text)
         descriptions[page.name] = desc
     (out / "nav.json").write_text(json.dumps(nav, indent=1))

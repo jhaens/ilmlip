@@ -6,7 +6,9 @@ self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', (e) => {
   const r = e.request;
   if (r.cache === 'only-if-cached' && r.mode !== 'same-origin') return;
-  e.respondWith(fetch(r).then((res) => {
+  // ask the server again for our own files (a 304 if unchanged): http.server sends no lifetime, so browsers guess one
+  const own = new URL(r.url).origin === self.location.origin;
+  e.respondWith(fetch(r, own ? {cache: 'no-cache'} : undefined).then((res) => {
     if (res.status === 0) return res;
     const h = new Headers(res.headers);
     h.set('Cross-Origin-Opener-Policy', 'same-origin');

@@ -168,7 +168,7 @@ def test_saddle_script_matches_neb(tmp_path):
     FIRE(neb, logfile=None).run(fmax=0.02, steps=500)
     energies = [im.get_potential_energy() for im in chain]
     barrier = max(energies) - energies[0]
-    code = tasks.template("saddle", {"displace": "27", "displacement": 0.1, "fmax": 0.01})
+    code = tasks.template("saddle", {"direction": f"[[27, {0.5 * d}, 0, 0]]", "fmax": 0.01})
     path = tmp_path / "run.py"
     path.write_text(tasks.export_script(code, "py", None, structures=[extxyz(start)]) + "\nprint('POS', atoms.positions[-1].tolist(), 'E0', e0)\n")
     r = subprocess.run([sys.executable, str(path)], capture_output=True, text=True, timeout=300, cwd=tmp_path)
@@ -181,7 +181,8 @@ def test_saddle_script_matches_neb(tmp_path):
 
 
 def test_saddle_bad_inputs():
-    for bad in ({"displace": "a"}, {"displace": "5-3"}, {"displacement": 0}, {"steps": 0}):
+    assert "direction = None" in tasks.template("saddle", {})
+    for bad in ({"direction": "a"}, {"direction": "[[1, 2]]"}, {"direction": "[[-1, 0, 0, 0]]"}, {"trust": 0}, {"steps": 0}):
         with pytest.raises(ValueError):
             tasks.template("saddle", bad)
 
@@ -205,3 +206,27 @@ def test_cell_relax_treats_the_vacuum_box_as_periodic(tmp_path):
     path.write_text(tasks.export_script(code, "py", None, structures=[extxyz(bare)]))
     r = subprocess.run([sys.executable, str(path)], capture_output=True, text=True, timeout=300, cwd=tmp_path)
     assert r.returncode != 0 and "add vacuum" in r.stderr
+
+
+def test_adsorption_script_runs_standalone(tmp_path):
+    import numpy as np
+    from ase.build import add_adsorbate, fcc111, molecule
+    slab = fcc111("Cu", (2, 2, 2), vacuum=6.0)
+    co = molecule("CO")
+    co.set_array("molecule", np.ones(2, bool))
+    add_adsorbate(slab, co, 2.0, "ontop")
+    path = tmp_path / "run.py"
+    path.write_text(tasks.export_script(tasks.template("adsorption", {"steps": 100}), "py", None, structures=[extxyz(slab)]))
+    r = subprocess.run([sys.executable, str(path)], capture_output=True, text=True, timeout=300, cwd=tmp_path)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "E_ads = " in r.stdout and "not converged" not in r.stdout
+
+
+@pytest.mark.parametrize("ensemble", ["nve", "bussi", "nvt", "langevin"])
+def test_md_positions_are_never_wrapped(ensemble):
+    """The MSD reads the recorded positions as they are: every ensemble it is offered for has to leave them unwrapped."""
+    atoms = bulk("Cu", "fcc", a=3.6, cubic=True)
+    atoms.set_velocities([[-1.0, 0, 0], [1.0, 0, 0], [-1.0, 0, 0], [1.0, 0, 0]])     # atoms 0, 2 start on the x = 0 face
+    code = tasks.template("md", {"ensemble": ensemble, "thermalize": False, "steps": 5, "temperature": 300})
+    exec(code, {"atoms": atoms, "calc": EMT(), "emit": lambda *a, **k: None, "recorder": lambda *a: (lambda: None, 1)})
+    assert atoms.positions[:, 0].min() < -0.1

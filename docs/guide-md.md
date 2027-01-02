@@ -53,7 +53,7 @@ For long runs use a GPU with the JAX extra (`pip install "ilmlip[cuda12]"`); for
 
 ## The first step is slow
 
-JAX compiles the step on a GPU and the C++ engine is built on a CPU the first time, so time a run after a warm-up of a few steps. The GPU kernels are kept on disk for later processes; with `ILMLIP_JAX_CACHE=1` JAX's programs are too ([environment variables](reference.html#environment-variables)).
+JAX compiles the step on a GPU and the C++ engine is built on a CPU the first time, so time a run after a warm-up of a few steps. On a GPU, JAX's compiled programs are kept on disk for later processes ([environment variables](reference.html#environment-variables)).
 
 ## The neighbour list
 

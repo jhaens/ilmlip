@@ -96,7 +96,6 @@ class App:
 HOSTILE = quote(json.dumps({
     "m": "<img src=x onerror=window.__pwned=1>",
     "t": "md",
-    "e": "<img src=x onerror=window.__pwned=1>",
     "q": ["<b>", "<b>"],
     "g": "<img src=x onerror=window.__pwned=1>",
     "p": {"steps": "<script>window.__pwned=1</script>", "ensemble": "<img src=x onerror=window.__pwned=1>"},
@@ -112,8 +111,6 @@ def boot(browser, site):
         "main": App(browser, site, viewport={"width": 1280, "height": 800}),
         "link": App(browser, site, "#" + quote(json.dumps({"m": "EMT", "t": "relax", "p": {"fmax": 0.123, "optimizer": "FIRE"}})),
                     viewport={"width": 1280, "height": 800}),
-        "example": App(browser, site, "#" + quote(json.dumps({"e": "graphene"})), viewport={"width": 1280, "height": 800}),
-        "saddle": App(browser, site, "#" + quote(json.dumps({"e": "al-adatom-hop"})), viewport={"width": 1280, "height": 800}),
         "hostile": App(browser, site, "#" + HOSTILE, viewport={"width": 1280, "height": 800}),
         "mobile": App(browser, site, viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, device_scale_factor=2),
     }

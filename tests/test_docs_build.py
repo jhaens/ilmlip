@@ -98,8 +98,9 @@ def test_playground_page(tmp_path):
     assert nav.index("playground.html") == nav.index("performance.html") + 1
     page = (tmp_path / "playground.html").read_text()
     assert "<noscript><nav" in page and 'name="description"' in page
+    assert re.search(r'src="assets/playground/app\.js\?v=\w+"', (tmp_path / "playground.html").read_text())     # no stale mix
     assert (tmp_path / "assets/playground/app.js").is_file() and not (tmp_path / "assets/playground/dev").exists()
-    assert 'src="assets/coi.js"' in page and (tmp_path / "coi-sw.js").is_file()
+    assert re.search(r'src="assets/coi\.js\?v=\w+"', page) and (tmp_path / "coi-sw.js").is_file()
     assert "coi.js" not in (tmp_path / "index.html").read_text()
 
 
@@ -108,7 +109,7 @@ def test_playground_script_ids_exist():
     page = (pg / "playground.html").read_text()
     ids = set(re.findall(r'\bid="([^"]+)"', page))
     used = set(re.findall(r'\$\("([\w-]+)"\)', (pg / "assets/playground/app.js").read_text()))
-    dynamic = {"b-kind", "b-fields"}      # created by app.js itself
+    dynamic = {"b-kind", "b-fields", "final-row", "final-set", "final-use", "final-cancel", "final-note"}      # created by app.js itself
     assert used - ids - dynamic == set()
 
 

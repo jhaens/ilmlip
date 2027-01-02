@@ -124,3 +124,38 @@ def test_null_pair_rcut_from_the_browser_header():
     assert calc.pair_rcut is None
     table = web.IlmlipWebCalculator(None, dict(species=[29, 8], rcut=5.0, pair_rcut=[[4.0, 5.0], [5.0, 4.5]])).pair_rcut
     assert table.shape == (2, 2)
+
+
+def test_a_list_built_by_another_calculator_is_not_updated():
+    """Two calculators share one engine, which holds one list (NEB images): a changed cell must not reuse it."""
+    class Shared:
+        key = built = 0
+
+        def native_list(self):
+            return True
+
+        def build_list(self, pos, *args):
+            self.key += 1
+            self.built = len(pos)
+            return 1.0, self.key
+
+        def set_cell(self, cell):
+            self.key += 1
+            return self.key
+
+        def has_list(self, key):
+            return key == self.key
+
+        def compute_cached(self, pos, mu, key):
+            assert self.built == len(pos)
+            return 0.0, np.zeros(len(pos)), np.zeros((len(pos), 3)), np.zeros((3, 3)), 0
+
+    engine = Shared()
+    meta = dict(species=[29], rcut=4.0, pair_rcut=None)
+    a, b = web.IlmlipWebCalculator(engine, meta), web.IlmlipWebCalculator(engine, meta)
+    atoms = bulk("Cu", cubic=True)
+    a.get_potential_energy(atoms)
+    b.get_potential_energy(atoms.repeat(2))
+    atoms.set_cell(atoms.cell * 1.001, scale_atoms=True)
+    a.get_potential_energy(atoms)
+    assert a.n_rebuilds == 2

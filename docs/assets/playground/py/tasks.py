@@ -1,6 +1,6 @@
 """Templates: readable ASE code per task. template(task, params) returns the source; it runs with
 atoms, calc, images, make_calc, emit, report_vibrations, report_eos, report_phonons, report_elastic,
-report_saddle and Phonons."""
+report_saddle, report_adsorption, recorder, prfo, fd_hessian, hessian_progress and Phonons."""
 
 import ast
 import json
@@ -134,6 +134,8 @@ from {mod} import {cls}
 rng = np.random.default_rng()
 atoms.calc = calc
 {guard}{start}{make}
+record, stride = recorder(atoms, {dt}, {steps})     # what the page's analysis reads
+dyn.attach(record, interval=stride)
 dyn.attach(lambda: emit(atoms, step=dyn.nsteps, time_ps=dyn.nsteps * dyn.dt / units.fs / 1000, total={steps}), interval={every})
 for _ in dyn.irun({steps}):
     pass
@@ -143,8 +145,12 @@ print(f"{{dyn.nsteps}} steps, T = {{atoms.get_temperature():.1f}} K")
 
 def neb(p):
     opt, mod = _optimizer(p, "FIRE")
-    n, fmax, steps = _int(p, "n_images", 5, 1, 50), _num(p, "fmax", 0.05, 1e-6, 100), _int(p, "steps", 200, 1, 100000)
+    n, fmax, steps = _int(p, "n_images", 5, 1, 48), _num(p, "fmax", 0.05, 1e-6, 100), _int(p, "steps", 200, 1, 100000)
     climb = "True" if p.get("climb", True) else "False"
+    ends = f"""for end in (initial, final):        # the path runs between two minima
+    for _ in {opt}(end, logfile=None).irun(fmax={fmax}, steps={steps}):
+        pass
+""" if p.get("relax_ends", True) else ""
     return f'''# {DOCS}neb.html
 import numpy as np
 from ase.mep import NEB
@@ -152,10 +158,12 @@ from {mod} import {opt}
 
 assert len(images) >= 2, "NEB needs the initial and the final structure"
 initial, final = images[0], images[-1]
+# the interpolation keeps an N x N distance matrix per image
+assert len(initial) ** 2 * {n + 2} <= 6e7, f"{{len(initial)}} atoms with {n} images need too much memory: use fewer images or atoms"
 chain = [initial] + [initial.copy() for _ in range({n})] + [final]
 for image in chain:
     image.calc = make_calc()
-neb = NEB(chain, k={_num(p, "k", 0.1, 1e-6, 100)}, climb={climb}, method="improvedtangent")
+{ends}neb = NEB(chain, k={_num(p, "k", 0.1, 1e-6, 100)}, climb={climb}, method="improvedtangent")
 neb.interpolate(method="idpp", mic=True)
 
 def report():
@@ -163,14 +171,19 @@ def report():
     emit(chain[int(np.argmax(band))], store=False, step=opt.nsteps, band=[e - band[0] for e in band],
          atoms_per_step={n} * len(initial), total={steps})
 
+def finish():       # also after Stop: one frame per image of the band as it is
+    band = [im.get_potential_energy() for im in chain]
+    print(f"barrier {{max(band) - band[0]:.4f}} eV, reaction energy {{band[-1] - band[0]:.4f}} eV")
+    for k, image in enumerate(chain):
+        emit(image, step=k, final=True, band=[e - band[0] for e in band])
+
 opt = {opt}(neb)
 opt.attach(report, interval=1)
-for _ in opt.irun(fmax={fmax}, steps={steps}):
-    pass
-band = [im.get_potential_energy() for im in chain]
-print(f"barrier {{max(band) - band[0]:.4f}} eV, reaction energy {{band[-1] - band[0]:.4f}} eV")
-for k, image in enumerate(chain):
-    emit(image, step=k, final=True, band=[e - band[0] for e in band])
+try:
+    for _ in opt.irun(fmax={fmax}, steps={steps}):
+        pass
+finally:
+    finish()
 '''
 
 
@@ -214,7 +227,7 @@ EOS = ("sj", "birchmurnaghan", "vinet", "murnaghan", "birch", "pouriertarantola"
 
 
 def eos(p):
-    pts, strain = _int(p, "points", 7, 3, 101), _num({"s": float(p.get("strain", 5)) / 100}, "s", 0.05, 0.001, 0.5)
+    pts, strain = _int(p, "points", 7, 3, 101), _num({"strain": float(p.get("strain", 5)) / 100}, "strain", 0.05, 0.001, 0.5)
     kind = _choice(p, "eos", "birchmurnaghan", EOS)
     return f'''# {DOCS}eos.html
 import numpy as np
@@ -240,14 +253,23 @@ report_eos(eos, atoms, pressure)
 '''
 
 
-def _cell_relax(emit_total):
-    return f"""# relax the cell first: the result is only meaningful at a minimum
+def _cell_relax(p):
+    """(imports, code) of the optional relaxation with the cell before phonons and elastic constants."""
+    if not p.get("relax", True):
+        return "", ""
+    return "from ase.filters import FrechetCellFilter\nfrom ase.optimize import BFGS\n", """# relax the cell first: the result is only meaningful at a minimum
 target = FrechetCellFilter(atoms)
 opt = BFGS(target, logfile=None)
-opt.attach(lambda: emit(atoms, step=opt.nsteps, total={emit_total}), interval=1)
+opt.attach(lambda: emit(atoms, step=opt.nsteps, total=200), interval=1)
 for converged in opt.irun(fmax=0.001, steps=200):
     pass
 print("relaxed" if converged else "not converged", "after", opt.nsteps, "steps")
+"""
+
+
+# in the scripts: which cell vectors cross a vacuum gap (the cells of slabs are periodic all the same)
+VACUUM = """s, height = atoms.get_scaled_positions() % 1, 1 / np.linalg.norm(atoms.cell.reciprocal(), axis=1)
+vacuum = np.array([np.diff(x, append=x[0] + 1).max() for x in np.sort(s, axis=0).T]) * height >= 5.0    # gaps of 5 A or more
 """
 
 
@@ -255,16 +277,17 @@ def phonons(p):
     n = _int(p, "supercell", 3, 1, 8)
     delta, mesh = _num(p, "delta", 0.01, 0.001, 0.1), _int(p, "mesh", 12, 4, 30)
     sigma, points = _num(p, "sigma", 0.1, 0.01, 5), _int(p, "points", 150, 20, 1000)
-    relax = bool(p.get("relax", True))
+    head, first = _cell_relax(p)
     prim = bool(p.get("primitive", True))
-    head = "from ase.filters import FrechetCellFilter\nfrom ase.optimize import BFGS\n" if relax else ""
-    first = _cell_relax(200) if relax else ""
     reduce = ('n_input = len(atoms)\natoms = primitive_cell(atoms)\n'
               'print(f"reduced {n_input} -> {len(atoms)} atoms (primitive cell)")\n') if prim else ""
     return f'''# {DOCS}phonons.html
 # Force constants from central differences in a {n}x{n}x{n} supercell (6 force calls per atom of the cell),
 # then the dynamical matrix along the standard Brillouin-zone path and on a q-mesh for the density of states.
+import numpy as np
 {head}
+{VACUUM}atoms = atoms.copy()
+atoms.pbc = atoms.pbc & ~vacuum     # no supercell and no q-points across vacuum
 {reduce}atoms.calc = calc
 assert atoms.pbc.any() and atoms.cell.rank > 0, "phonons need a periodic structure (a cell with periodic boundaries)"
 {first}n = [{n} if periodic else 1 for periodic in atoms.pbc]
@@ -277,10 +300,8 @@ report_phonons(ph, atoms.cell.bandpath(npoints={points}, pbc=atoms.pbc), mesh=[{
 
 
 def elastic(p):
-    eps = _num({"s": float(p.get("strain", 0.5)) / 100}, "s", 0.005, 1e-4, 0.05)
-    relax = bool(p.get("relax", True))
-    head = "from ase.filters import FrechetCellFilter\nfrom ase.optimize import BFGS\n" if relax else ""
-    first = _cell_relax(200) if relax else ""
+    eps = _num({"strain": float(p.get("strain", 0.5)) / 100}, "strain", 0.005, 1e-4, 0.05)
+    head, first = _cell_relax(p)
     return f'''# {DOCS}atoms.html#ase.Atoms.get_stress
 # Stiffness matrix C (GPa, Voigt order xx yy zz yz xz xy): the stress response to +-{eps} strains, 12 stress calls.
 # With more than one atom per cell the atoms relax at every strain.
@@ -290,6 +311,7 @@ from ase.optimize import BFGS
 {head}
 atoms.calc = calc
 assert atoms.pbc.all() and atoms.cell.rank == 3, "elastic constants need a periodic cell in all three directions"
+{VACUUM}assert not vacuum.any(), "elastic constants are for bulk crystals: this cell has vacuum"
 assert len(atoms) <= 64, "too many atoms for the browser: use a primitive cell"
 try:
     atoms.get_stress()
@@ -320,69 +342,92 @@ report_elastic(C, stress0, bad)
 '''
 
 
-def _indices(text):
-    """Atom indices from "3, 7-9" (empty: none given)."""
-    out = []
-    for part in str(text).replace(" ", "").split(","):
-        if not part:
-            continue
-        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
-        if not m or (m[2] and int(m[2]) < int(m[1])) or (m[2] and int(m[2]) - int(m[1]) > 100000):
-            raise ValueError("atoms to displace: write indices like 12 or 3, 7-9")
-        out += range(int(m[1]), int(m[2] or m[1]) + 1)
-    return out
+def _direction(text):
+    """(indices, vectors) from the page's drag, "[[atom, dx, dy, dz], ...]"; empty: none."""
+    if not str(text or "").strip():
+        return [], []
+    try:
+        rows = [[int(i), float(x), float(y), float(z)] for i, x, y, z in json.loads(text)]
+    except (TypeError, ValueError):
+        raise ValueError("direction: write rows like [[12, 0.5, 0, 0]]") from None
+    if not all(r[0] >= 0 and all(map(math.isfinite, r[1:])) for r in rows):
+        raise ValueError("direction: write rows like [[12, 0.5, 0, 0]]")
+    return [r[0] for r in rows], [r[1:] for r in rows]
 
 
 def saddle(p):
-    disp, fmax, steps = _num(p, "displacement", 0.1, 0.001, 2), _num(p, "fmax", 0.02, 1e-4, 10), _int(p, "steps", 300, 1, 5000)
-    ids = _indices(p.get("displace", ""))
-    pick = repr(ids) if ids else "np.flatnonzero(free).tolist()"
+    fmax, steps = _num(p, "fmax", 0.02, 1e-4, 10), _int(p, "steps", 100, 1, 5000)
+    trust, every = _num(p, "trust", 0.2, 0.01, 1), _int(p, "recompute", 20, 1, 5000)
+    ids, vectors = _direction(p.get("direction", ""))
+    guess = "direction = None      # no guess: follow the softest mode"
+    if ids:
+        guess = f"""direction = np.zeros((len(atoms), 3))       # the guess of the reaction coordinate
+direction[{ids}] = {vectors}"""
     check = "True" if p.get("check", True) else "False"
-    return f'''# {DOCS}dimer.html
-# Dimer method: climb from the start structure to the nearest first-order saddle point.
+    return f'''# Partitioned rational function optimisation (Baker 1986): https://doi.org/10.1002/jcc.540070402
+# Climbs along one Hessian eigenmode and goes downhill along all others, to a first-order saddle point.
 import numpy as np
-from ase.mep.dimer import DimerControl, MinModeAtoms, MinModeTranslate
 
-rng = np.random.default_rng()
 atoms.calc = calc
 free = np.ones(len(atoms), bool)
 for c in atoms.constraints:
     free[c.get_indices()] = False
-moved = {pick}
-assert moved and free[moved].all(), "the atoms to displace must exist and not be fixed"
+# a Hessian costs 6 force calls per free atom and is a dense 3N x 3N matrix
+assert free.sum() <= 200, "at most 200 free atoms: fix the others (move_mask) or use NEB"
 e0 = atoms.get_potential_energy()
-mode = np.zeros((len(atoms), 3))
-mode[moved] = rng.normal(size=(len(moved), 3))
-mode *= {disp} / np.linalg.norm(mode)   # the first guess of the dimer axis
-control = DimerControl(initial_eigenmode_method="displacement", displacement_method="vector", logfile=None, mask=free.tolist())
-dimer = MinModeAtoms(atoms, control)
-dimer.displace(displacement_vector=mode)
-opt = MinModeTranslate(dimer, logfile=None)
-opt.attach(lambda: emit(atoms, step=opt.nsteps, total={steps}), interval=1)
-for converged in opt.irun(fmax={fmax}, steps={steps}):
-    pass
-print("converged" if converged else "not converged", "after", opt.nsteps, "steps")
+{guess}
+for kind, i, value in prfo(atoms, fmax={fmax}, steps={steps}, direction=direction, trust={trust}, recompute={every}):
+    if kind == "hessian":
+        hessian_progress(i, value)
+    elif kind == "step":
+        emit(atoms, step=i, total={steps})
+    else:
+        nsteps, converged = i, value
+print("converged" if converged else "not converged", "after", nsteps, "steps")
 print(f"saddle energy {{atoms.get_potential_energy():.6f}} eV, {{atoms.get_potential_energy() - e0:+.4f}} eV from the start")
 
-eigenvalues = None
+eigenvalues = hessian = None
 if {check}:
     # finite-difference Hessian of the free atoms (eV/A^2): a first-order saddle has exactly one negative eigenvalue
-    idx = np.flatnonzero(free)
-    if len(idx) > 100:
-        print("curvature check skipped: more than 100 free atoms")
-    else:
-        x0, delta = atoms.positions.copy(), 0.01
-        hessian = np.zeros((3 * len(idx), 3 * len(idx)))
-        for k, (a, c) in enumerate((a, c) for a in idx for c in range(3)):
-            f = []
-            for sign in (1, -1):
-                atoms.positions[a, c] = x0[a, c] + sign * delta
-                f.append(atoms.get_forces()[idx].ravel().copy())
-            atoms.positions[a, c] = x0[a, c]
-            hessian[k] = (f[1] - f[0]) / (2 * delta)
-        eigenvalues = np.linalg.eigvalsh((hessian + hessian.T) / 2)
-        print(f"{{(eigenvalues < -0.01).sum()}} negative Hessian eigenvalue(s), lowest {{eigenvalues[0]:.3f}} eV/A^2")
-report_saddle(atoms.get_potential_energy() - e0, bool(converged), opt.nsteps, eigenvalues)
+    for done, n, hessian in fd_hessian(atoms, np.flatnonzero(free)):
+        hessian_progress(done, n)
+    eigenvalues = np.linalg.eigvalsh((hessian + hessian.T) / 2)
+    print(f"{{(eigenvalues < -0.01).sum()}} negative Hessian eigenvalue(s), lowest {{eigenvalues[0]:.3f}} eV/A^2")
+report_saddle(atoms.get_potential_energy() - e0, bool(converged), nsteps, eigenvalues,
+              atoms, np.flatnonzero(free), hessian)
+'''
+
+
+def adsorption(p):
+    opt, mod = _optimizer(p, "BFGS")
+    fmax, steps = _num(p, "fmax", 0.05, 1e-6, 100), _int(p, "steps", 200, 1, 100000)
+    return f'''# {DOCS}optimize.html
+# E_ads = E(slab + molecule) - E(slab) - E(molecule), all three relaxed with the same settings.
+# atoms.arrays["molecule"] marks the molecule's atoms.
+from {mod} import {opt}
+
+assert "molecule" in atoms.arrays, "build a slab with a molecule from SMILES first"
+mol = atoms.arrays["molecule"].astype(bool)
+assert mol.any() and not mol.all(), "the structure needs both a slab and a molecule"
+slab, molecule = atoms[~mol], atoms[mol]
+molecule.pbc, molecule.cell = False, None
+molecule.center(vacuum=8.0)     # the isolated molecule in a box
+if "spin" in atoms.info:        # a model with charge and spin inputs: one state serves all three
+    assert (atoms.info["charge"], atoms.info["spin"]) == (0, 1) and not slab.numbers.sum() % 2 and not molecule.numbers.sum() % 2, \\
+        "the adsorption energy needs charge 0, multiplicity 1 and an even electron count of both slab and molecule"
+
+slab.calc, molecule.calc, atoms.calc = make_calc(), make_calc(), calc
+energies, done = [], True
+for name, system in (("slab", slab), ("molecule", molecule), ("slab + molecule", atoms)):
+    opt = {opt}(system, logfile=None)
+    if system is atoms:
+        opt.attach(lambda: emit(atoms, step=opt.nsteps, total={steps}), interval=1)
+    for converged in opt.irun(fmax={fmax}, steps={steps}):
+        pass
+    done = done and bool(converged)
+    energies.append(system.get_potential_energy())
+    print(f"{{name}}: {{energies[-1]:.6f}} eV, {{'converged' if converged else 'not converged'}} after {{opt.nsteps}} steps")
+report_adsorption(energies[2], energies[0], energies[1], done)
 '''
 
 
@@ -394,7 +439,7 @@ print(atoms.get_potential_energy())
 '''
 
 
-TASKS = dict(single=single, relax=relax, md=md, neb=neb, vibrations=vibrations, phonons=phonons, elastic=elastic, saddle=saddle, eos=eos, script=script)
+TASKS = dict(single=single, relax=relax, md=md, neb=neb, vibrations=vibrations, phonons=phonons, elastic=elastic, saddle=saddle, adsorption=adsorption, eos=eos, script=script)
 
 
 def template(task, params=None):
@@ -410,7 +455,7 @@ def _module_source(name):
     return src if not isinstance(first, ast.Expr) else "\n".join(src.splitlines()[first.end_lineno:]).strip("\n") + "\n"
 
 
-HELPER_MODULES = {"Phonons": "phonons.py", "primitive_cell": "phonons.py", "report_elastic": "elastic.py"}
+HELPER_MODULES = {"Phonons": "phonons.py", "primitive_cell": "phonons.py", "report_elastic": "elastic.py", "prfo": "prfo.py", "fd_hessian": "prfo.py"}
 
 STUBS = {
     "emit": "def emit(*args, **kwargs):\n    pass\n",
@@ -464,8 +509,15 @@ STUBS = {
     for note in r["notes"]:
         print(note)
 ''',
-    "report_saddle": '''def report_saddle(energy, converged, steps, eigenvalues=None):
+    "report_saddle": '''def report_saddle(energy, converged, steps, eigenvalues=None, *mode):
     print(f"saddle {energy:+.4f} eV from the start, {'converged' if converged else 'not converged'} after {steps} steps")
+''',
+    "hessian_progress": "def hessian_progress(done, total):\n    pass\n",
+    "report_adsorption": '''def report_adsorption(total, slab, molecule, converged=True):
+    print(f"E_ads = {total - slab - molecule:.4f} eV" + ("" if converged else " (not converged)"))
+''',
+    "recorder": '''def recorder(atoms, dt_fs, steps):     # the page keeps the run for its analysis; nothing to do here
+    return (lambda: None), max(1, steps)
 ''',
     "report_eos": '''def report_eos(eos, atoms, pressure=None):
     v0, e0, b = eos.fit()
