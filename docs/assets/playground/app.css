@@ -12,6 +12,14 @@ body.pg-app main.pg { overflow: hidden; }
 .vbar { flex: none; display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding: 6px 16px; background: var(--bg); }
 .vbar[hidden] { display: none; }
 .vbar select { width: auto; }
+.selmenu { position: absolute; z-index: 3; left: 8px; top: 40px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; max-width: calc(100% - 16px); font-size: 12px; }
+.selmenu[hidden] { display: none; }
+.selmenu form { display: flex; gap: 6px; }
+.selmenu :is(span, button, input) { font: 12px var(--sans); color: var(--fg); background: var(--bg); border: 0; border-radius: 7px; padding: 4px 9px; box-shadow: 0 1px 4px rgb(0 0 0 / 0.18); }
+.selmenu input[type="text"] { width: 6.5em; height: 24px; min-height: 0; font-size: 12px; padding: 2px 9px; }
+.selmenu button { cursor: pointer; }
+.selmenu button:hover:not(:disabled) { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 60%, transparent); }
+.selmenu :disabled { opacity: 0.5; cursor: not-allowed; }
 .chip {
   font: 13px var(--sans); color: var(--muted); background: var(--panel); border: 1px solid transparent; border-radius: 999px; padding: 4px 12px; cursor: pointer;
 }
@@ -85,7 +93,13 @@ details.more { margin: 8px 0 0; }
 details.more > summary { font-size: 14px; padding: 4px 0; }
 .fld { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 4px 10px; align-items: center; padding: 3px 0; }
 .fld[hidden] { display: none; }
+.results { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; max-height: 320px; overflow-y: auto; margin-top: 8px; }
+.results[hidden], .results:empty { display: none; }
+.results button { display: flex; flex-direction: column; text-align: left; font-size: 12.5px; padding: 7px 10px; overflow-wrap: anywhere; }
+.results strong { font-size: 15px; margin-bottom: 2px; }
+.results span { color: var(--muted); }
 .fld > label, .fld > .lab { font-size: 13.5px; color: var(--muted); }
+.fld #final-row { grid-column: 1 / -1; margin: 0; }
 .fld .trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
 .fld input[type="checkbox"] { accent-color: var(--accent); justify-self: start; width: 16px; height: 16px; }
 .fld small { grid-column: 1 / -1; color: var(--faint); font-size: 12.5px; margin-top: -2px; }
@@ -123,6 +137,15 @@ details.more > summary { font-size: 14px; padding: 4px 0; }
 .pl-fill { fill: color-mix(in srgb, var(--accent) 22%, transparent); stroke: var(--accent); stroke-width: 1; }
 .pl-line.pl-soft { stroke-width: 1.2; opacity: 0.55; }
 .pl-dot { fill: var(--accent); }
+#an-plots { margin-top: 16px; }
+#an > .row:last-child { margin-bottom: 14px; }
+.pl-fit { stroke: var(--fg); stroke-width: 1.2; stroke-dasharray: 5 3; }
+.plot svg[role="group"] { touch-action: pan-y; }
+.pl-handle { cursor: ew-resize; outline: none; }
+.pl-handle rect { fill: transparent; }
+.pl-handle line { stroke: var(--fg); stroke-width: 1.5; }
+.pl-handle:hover line, .pl-handle:focus-visible line { stroke-width: 3; }
+
 .pl-mark line { stroke: var(--accent); stroke-width: 1; opacity: 0.4; }
 .pl-mark circle { fill: var(--accent); stroke: var(--bg); stroke-width: 1.5; }
 .pl-min line { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
@@ -141,6 +164,8 @@ details.more > summary { font-size: 14px; padding: 4px 0; }
 #log-box code { font-size: 12px; white-space: pre-wrap; }
 .dl { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .dl .btn { padding: 4px 10px; font-size: 13px; }
+div.dl { flex-wrap: nowrap; gap: 4px; }
+div.dl .btn { flex: 1 1 auto; min-width: 0; padding: 4px 3px; white-space: nowrap; }
 .dl { align-items: baseline; font-size: 13px; }
 .lnk { font: inherit; color: var(--fg); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
 .lnk:hover:not(:disabled) { color: var(--accent); }

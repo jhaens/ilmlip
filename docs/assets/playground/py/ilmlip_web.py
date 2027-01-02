@@ -219,7 +219,9 @@ class IlmlipWebCalculator(Calculator):
         cell = atoms.cell.array
         if (st is None or st["native"] != self._native() or len(st["numbers"]) != len(atoms)
                 or not np.array_equal(st["numbers"], atoms.numbers)
-                or not np.array_equal(st["pbc"], atoms.pbc & cell.any(1))):
+                or not np.array_equal(st["pbc"], atoms.pbc & cell.any(1))
+                # another calculator (NEB images, say) has built its list since: this one must not be updated
+                or st["native"] and not self.engine.has_list(st["key"])):
             return False
         ref, strain, old = st["ref"], 0.0, st["cell"]
         if not np.array_equal(old, cell):
@@ -285,9 +287,6 @@ class IlmlipWebCalculator(Calculator):
             if not self._valid(atoms):
                 self._build(atoms, mu)
             st = self._nl
-            if st["native"] and not self.engine.has_list(st["key"]):
-                self._build(atoms, mu)
-                st = self._nl
             if st["native"]:
                 res = self.engine.compute_cached(np.ascontiguousarray(pos, np.float64), st["mu"], st["key"])
             else:

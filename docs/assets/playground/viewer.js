@@ -98,8 +98,8 @@ const CSS = `.mv{position:relative;overflow:hidden;touch-action:none;user-select
 .mv button{font:12px system-ui,sans-serif;padding:3px 9px;border-radius:7px;border:0;background:var(--mv-bg);color:var(--mv-fg);cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.18)}.mv button:hover{box-shadow:0 0 0 2px rgba(123,110,240,.6)}
 .mv .mv-e{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:16px;font:14px system-ui,sans-serif;color:var(--mv-fg)}`;
 
-const NONMETAL = new Set([1, 2, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18, 32, 33, 34, 35, 36, 52, 53, 54]);   // pure-metal frames get no bonds
-const NOOP = ['setFrames', 'appendFrame', 'replaceLast', 'setFrame', 'clear', 'onFrame', 'setStyle', 'showForces', 'showCell', 'resetView', 'setDark', 'setAutoRotate', 'setOrthographic', 'play', 'pause', 'setFps', 'setLoop', 'setOverlay', 'fitTo', 'onPick', 'onHover', 'onView'];
+const NONMETAL = new Set([1, 2, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18, 32, 33, 34, 35, 36, 52, 53, 54]);   // two metals get no bond
+const NOOP = ['photo', 'film', 'setMoveMode', 'setFrames', 'appendFrame', 'replaceLast', 'setFrame', 'clear', 'onFrame', 'setStyle', 'showForces', 'showCell', 'resetView', 'setDark', 'setAutoRotate', 'setOrthographic', 'play', 'pause', 'setFps', 'setLoop', 'setOverlay', 'fitTo', 'onPick', 'onView', 'onSelect', 'select'];
 
 export function createViewer(host, opts = {}) {
   const { controls = true, onEdit, canEdit } = opts;
@@ -178,7 +178,7 @@ export function createViewer(host, opts = {}) {
   let frames = [], cur = 0, follow = true, style = 'clean', forces = false, cell = true, ortho = false, obBtn = null;
   let touched = false, R, C = [0, 0, 0], D = 10, Rs = 5, sel = [], fscale = 0, playing = null, fps = 20, loop = true, bg = [1, 1, 1], isDark = false;
   let frameCbs = [], dirty = false, built = false;
-  let ov = null, ovSph = [], fitPts = null, pickCbs = [], hoverCbs = [], viewCbs = [], lastHover = -1;
+  let ov = null, ovSph = [], fitPts = null, pickCbs = [], viewCbs = [], selCbs = [];
   const defaultR = () => mul(rotX(-0.35), rotY(0.55));
   R = defaultR();
 
@@ -249,6 +249,7 @@ export function createViewer(host, opts = {}) {
         for (let q = cnt[id]; q < cnt[id + 1]; q++) {
           const j = ord[q];
           if (j === i && !(t[0] || t[1] || t[2])) continue;
+          if (!NONMETAL.has(Z[i]) && !NONMETAL.has(Z[j])) continue;       // metals get no sticks between each other
           const dx = W[3 * j] + tx - W[3 * i], dy = W[3 * j + 1] + ty - W[3 * i + 1], dz = W[3 * j + 2] + tz - W[3 * i + 2], d2 = dx * dx + dy * dy + dz * dz, cut = cov(Z[i]) + cov(Z[j]) + 0.4;
           if (d2 < cut * cut && d2 > 0.16) out.push(i, dx, dy, dz);
         }
@@ -262,20 +263,66 @@ export function createViewer(host, opts = {}) {
     return d ? c.map((x, k) => x + (bg[k] - x) * d) : c;
   };
 
+  // photo of all frames in one: extra spheres along each atom's path (Catmull-Rom, so the sweep is smooth).
+  // The path runs through the atom's position of now, crossing periodic boundaries the short way
+  let trail = false;
+  function sweep() {
+    const f = frames[cur], n = f.numbers.length, cl = cellOf(f), Ai = cl && inv3(cl), pbc = f.pbc || [];
+    const list = frames.filter((g) => g.numbers.length === n), at = list.indexOf(f), paths = [], out = [];
+    out.moving = new Set();
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+      const q = [], go = (t, from) => {
+        const a = list[from].positions, d = [0, 1, 2].map((k) => list[t].positions[3 * i + k] - a[3 * i + k]);
+        if (Ai) {
+          const s = [0, 1, 2].map((k) => (pbc[k] ? Math.round(d[0] * Ai[k] + d[1] * Ai[3 + k] + d[2] * Ai[6 + k]) : 0));
+          for (let c = 0; c < 3; c++) d[c] -= s[0] * cl[c] + s[1] * cl[3 + c] + s[2] * cl[6 + c];
+        }
+        q[t] = d.map((x, k) => q[from][k] + x); total += Math.hypot(...d);
+      };
+      q[at] = [0, 1, 2].map((k) => f.positions[3 * i + k]);
+      for (let t = at + 1; t < list.length; t++) go(t, t - 1);
+      for (let t = at - 1; t >= 0; t--) go(t, t + 1);
+      paths.push(q);
+    }
+    const step = Math.max(0.01, total / 30000);    // Angstrom between spheres (finer shows no ridges); the cap keeps a long MD drawable
+    paths.forEach((q, i) => {
+      const far = q.reduce((m, p) => Math.max(m, Math.hypot(...p.map((x, k) => x - q[at][k]))), 0);
+      if (far < step) return;    // stays put
+      if (far > 0.2) out.moving.add(i);    // Angstrom: more than the wobble of a bystander
+      out.push([i, q[0]]);
+      for (let t = 0; t + 1 < q.length; t++) {
+        const a = q[Math.max(0, t - 1)], b = q[t], c = q[t + 1], d = q[Math.min(q.length - 1, t + 2)];
+        const m = Math.ceil(Math.hypot(...c.map((x, k) => x - b[k])) / step);
+        for (let j = 1; j <= m; j++) {
+          const u = j / m;
+          out.push([i, b.map((x, k) => x + 0.5 * u * (c[k] - a[k] + u * (2 * a[k] - 5 * x + 4 * c[k] - d[k] + u * (3 * (x - c[k]) + d[k] - a[k]))))]);
+        }
+      }
+    });
+    return out;
+  }
+
   function build() {
     built = true; const f = frames[cur]; nS = nC = 0;
     if (!f) return;
     const n = f.numbers.length, Z = f.numbers, P = f.positions, st = STYLES[style], wire = st.mode === 2;
-    const bl = st.bonds && f.numbers.some((z) => NONMETAL.has(z)) ? findBonds(f) : [];
-    const nbond = new Uint16Array(n); for (let k = 0; k < bl.length; k += 4) nbond[bl[k]]++;
-    sArr = grow(sArr, 8 * n); const stick = st.stick;
-    for (let i = 0; i < n; i++) {
-      const c = acol(i, Z[i]), r = st.lone && !nbond[i] ? st.lone : st.ball(Z[i]);
-      sArr.set([P[3 * i], P[3 * i + 1], P[3 * i + 2], r, c[0], c[1], c[2], sel.includes(i) || ov?.halo?.includes(i) ? 1 : 0], 8 * i);
+    const extra = trail && !wire ? sweep() : [];
+    let bl = st.bonds && f.numbers.some((z) => NONMETAL.has(z)) ? findBonds(f) : [];
+    if (trail === 'bare' && extra.moving?.size) {    // no stick on a moving atom: bonds among the others only
+      const still = [...Z.keys()].filter((i) => !extra.moving.has(i));
+      bl = findBonds({ ...f, numbers: still.map((i) => Z[i]), positions: still.flatMap((i) => [P[3 * i], P[3 * i + 1], P[3 * i + 2]]) });
+      for (let k = 0; k < bl.length; k += 4) bl[k] = still[bl[k]];
     }
-    nS = wire ? 0 : n;
+    const nbond = new Uint16Array(n); for (let k = 0; k < bl.length; k += 4) nbond[bl[k]]++;
+    const stick = st.stick;
+    sArr = grow(sArr, 8 * (n + extra.length));
+    const ball = (k, i, p) => sArr.set([...p, st.lone && !nbond[i] ? st.lone : st.ball(Z[i]), ...acol(i, Z[i]), !trail && (sel.includes(i) || ov?.halo?.includes(i)) ? 1 : 0], 8 * k);
+    for (let i = 0; i < n; i++) ball(i, i, [P[3 * i], P[3 * i + 1], P[3 * i + 2]]);
+    extra.forEach(([i, p], k) => ball(n + k, i, p));
+    nS = wire ? 0 : n + extra.length;
     setMesh(bl.length / 4 + n > 15000 ? 6 : 14);
-    const fl = forces && f.forces, cl = cell && cellOf(f);
+    const fl = forces && !trail && f.forces, cl = cell && cellOf(f);
     cArr = grow(cArr, 11 * (bl.length / 4 + (fl ? 2 * n : 0) + (ov ? (ov.edges?.length || 0) + 2 * (ov.arrows?.length || 0) : 0) + 8));
     const put = (a, ra, b, rb, c) => { cArr.set([a[0], a[1], a[2], ra, b[0], b[1], b[2], rb, c[0], c[1], c[2]], 11 * nC++); };
     if (!wire) for (let k = 0; k < bl.length; k += 4) {
@@ -388,7 +435,11 @@ export function createViewer(host, opts = {}) {
     const dpr = devicePixelRatio || 1, w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
     if (w === cw && h === ch) return;
     cw = canvas.width = w; ch = canvas.height = h;
-    const ss = dpr >= 2 || w * 2 > gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) ? 1 : 2; fw = w * ss; fh = h * ss;
+    const ss = dpr >= 2 || w * 2 > gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) ? 1 : 2;
+    alloc(w * ss, h * ss);
+  }
+  function alloc(w, h) {
+    fw = w; fh = h;
     if (!fbo) { fbo = gl.createFramebuffer(); rbC = gl.createRenderbuffer(); rbD = gl.createRenderbuffer(); }
     gl.bindRenderbuffer(gl.RENDERBUFFER, rbC); gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, fw, fh);
     gl.bindRenderbuffer(gl.RENDERBUFFER, rbD); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, fw, fh);
@@ -413,11 +464,11 @@ export function createViewer(host, opts = {}) {
     else { P[0] = 1 / (t * asp); P[5] = 1 / t; P[10] = (fr + n) / (n - fr); P[11] = -1; P[14] = 2 * fr * n / (n - fr); }
     return P;
   };
-  function uniforms(p, P) {
+  function uniforms(p, P, zoom = 1) {
     const u = p.u, T = new Float32Array(9); for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) T[c * 3 + r] = R[r * 3 + c];
     gl.useProgram(p.p); gl.uniformMatrix3fv(u.uR, false, T); gl.uniform3fv(u.uC, C); gl.uniform1f(u.uD, D); gl.uniformMatrix4fv(u.uP, false, P);
     gl.uniform1f(u.uOrtho, ortho ? 1 : 0); gl.uniform1f(u.uMode, STYLES[style].mode); gl.uniform1f(u.uRs, Rs); gl.uniform1f(u.uFog, STYLES[style].mode ? 0 : 1);
-    gl.uniform2f(u.uPx, P[5] * fh * 0.5, 1.5 * fh / ch); gl.uniform3fv(u.uBg, bg); gl.uniform3fv(u.uAcc, ACC); gl.uniform3fv(u.uInk, isDark ? [0.82, 0.84, 0.9] : [0.16, 0.17, 0.2]);
+    gl.uniform2f(u.uPx, P[5] * fh * 0.5, 1.5 * zoom * fh / ch); gl.uniform3fv(u.uBg, bg); gl.uniform3fv(u.uAcc, ACC); gl.uniform3fv(u.uInk, isDark ? [0.82, 0.84, 0.9] : [0.16, 0.17, 0.2]);
   }
   // silhouette of each overlay sphere: a thin screen-width ring on the tangent circle
   function drawRings(P) {
@@ -442,24 +493,81 @@ export function createViewer(host, opts = {}) {
     dirty = false; if (lost) return;
     if (!canvas.clientWidth || !canvas.clientHeight) return;
     size(); if (!built) build();
-    const P = proj();
+    paint();
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbo); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.blitFramebuffer(0, 0, fw, fh, 0, 0, cw, ch, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+    gl.bindVertexArray(null); placeLabel(); viewCbs.forEach((cb) => cb());
+  }
+  // the scene into fbo; alpha 0 leaves the background transparent (colours come out premultiplied)
+  function paint(alpha = 1, zoom = 1) {
+    const P = proj(), blend = () => { gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA); };
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.viewport(0, 0, fw, fh);
-    gl.clearColor(bg[0], bg[1], bg[2], 1); gl.clearDepth(1); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true);
+    gl.clearColor(bg[0] * alpha, bg[1] * alpha, bg[2] * alpha, alpha); gl.clearDepth(1); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    if (nS) { uniforms(PS, P); gl.bindVertexArray(sVao); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, nS); }
-    if (nC) { uniforms(PC, P); gl.bindVertexArray(cVao); gl.drawElementsInstanced(gl.TRIANGLES, meshIdx, gl.UNSIGNED_SHORT, 0, nC); }
+    if (nS) { uniforms(PS, P, zoom); gl.bindVertexArray(sVao); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, nS); }
+    if (nC) { uniforms(PC, P, zoom); gl.bindVertexArray(cVao); gl.drawElementsInstanced(gl.TRIANGLES, meshIdx, gl.UNSIGNED_SHORT, 0, nC); }
     if (nL + nP + nPs + nF) {
-      uniforms(PL, P); const U = PL.u.uPt, px = 4 * Math.min(2, devicePixelRatio || 1) * fh / ch; gl.bindVertexArray(lVao); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.uniform1f(U, 0); if (nL) gl.drawArrays(gl.LINES, 0, nL);
+      uniforms(PL, P); const U = PL.u.uPt, px = 4 * Math.min(2, devicePixelRatio || 1) * zoom * fh / ch; gl.bindVertexArray(lVao); blend();
+      // GL lines are one pixel wide: a saved image draws them twice more, one pixel aside
+      gl.uniform1f(U, 0); if (nL) for (const [x, y] of alpha ? [[0, 0]] : [[0, 0], [1, 0], [0, 1]]) { gl.viewport(x, y, fw, fh); gl.drawArrays(gl.LINES, 0, nL); }
+      gl.viewport(0, 0, fw, fh);
       gl.uniform1f(U, px); if (nP) gl.drawArrays(gl.POINTS, nL, nP);
       gl.uniform1f(U, 2.2 * px); if (nPs) gl.drawArrays(gl.POINTS, nL + nP, nPs);
       gl.uniform1f(U, 0); gl.depthMask(false); if (nF) gl.drawArrays(gl.TRIANGLES, nL + nP + nPs, nF);
       gl.depthMask(true); gl.disable(gl.BLEND);
     }
     if (ovSph.length) drawRings(P);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbo); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-    gl.blitFramebuffer(0, 0, fw, fh, 0, 0, cw, ch, gl.COLOR_BUFFER_BIT, gl.LINEAR);
-    gl.bindVertexArray(null); placeLabel(); viewCbs.forEach((cb) => cb());
+  }
+  // the measurement and the cell axis letters are page elements: paint them into a saved image where they are on screen
+  function drawLabels(c, k) {
+    const o = canvas.getBoundingClientRect();
+    for (const e of [lab, ...aLab]) {
+      const s = getComputedStyle(e); if (s.display === 'none') continue;
+      const r = e.getBoundingClientRect(), x = (r.left - o.left) * k, y = (r.top - o.top) * k, w = r.width * k, h = r.height * k;
+      c.font = `${s.fontStyle} ${s.fontWeight} ${parseFloat(s.fontSize) * k}px ${s.fontFamily}`; c.textAlign = 'center'; c.textBaseline = 'middle';
+      if (e === lab) {    // on its own box, so it reads on any background
+        c.beginPath(); c.roundRect(x, y, w, h, 6 * k); c.fillStyle = s.backgroundColor; c.fill();
+        c.lineWidth = 2 * k; c.strokeStyle = 'rgb(123,110,240)'; c.stroke();
+      } else { c.lineWidth = 3 * k; c.lineJoin = 'round'; c.strokeStyle = css(bg); c.strokeText(e.textContent, x + w / 2, y + h / 2); }
+      c.fillStyle = s.color; c.fillText(e.textContent, x + w / 2, y + h / 2);
+    }
+  }
+  // PNG of the current view on a transparent background, twice the on-screen size or the device's if finer
+  function photo(edge, all) { // edge: return the canvas itself, its long edge at most this; all: every frame at once ('bare': without sticks on moving atoms)
+    const dpr = devicePixelRatio || 1, k = Math.min(Math.max(2, dpr), (edge || Infinity) / Math.max(canvas.clientWidth, canvas.clientHeight)), w = Math.round(canvas.clientWidth * k), h = Math.round(canvas.clientHeight * k);
+    if (all) { trail = all; built = false; }
+    render();
+    const ss = 2 * Math.max(w, h) > gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) ? 1 : 2;     // supersampling smooths the edges
+    const sides = meshSides; setMesh(64);      // round sticks and arrows; the screen keeps its coarser mesh
+    cw = w; ch = h; alloc(w * ss, h * ss); paint(0, k / dpr);
+    const px = new Uint8ClampedArray(4 * fw * fh);
+    gl.readPixels(0, 0, fw, fh, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(px.buffer));
+    if (all) { trail = false; built = false; }
+    setMesh(sides); cw = 0; render();               // back to the screen
+    for (let i = 0; i < px.length; i += 4) if (px[i + 3] && px[i + 3] < 255) for (let c = 0; c < 3; c++) px[i + c] = px[i + c] * 255 / px[i + 3];
+    const big = document.createElement('canvas'), out = document.createElement('canvas');
+    big.width = w * ss; big.height = h * ss; out.width = w; out.height = h;
+    big.getContext('2d').putImageData(new ImageData(px, w * ss, h * ss), 0, 0);
+    const c2 = out.getContext('2d'); c2.imageSmoothingQuality = 'high'; c2.translate(0, h); c2.scale(1, -1); c2.drawImage(big, 0, 0, w, h);
+    c2.setTransform(1, 0, 0, 1, 0, 0); drawLabels(c2, k);
+    return edge ? out : new Promise((res) => out.toBlob(res, 'image/png'));
+  }
+  // what a GIF shows, with the camera of now: the frames at the playback speed, or a turn of the only one.
+  // A shot borrows the viewer and gives it back before the browser paints, so playback and input go on meanwhile
+  function film(most = 120, edge = 1600) {
+    const list = frames.slice(), view = [R, C, D], turn = list.length === 1, n = turn ? 72 : list.length, count = Math.min(most, n);
+    const at = (j) => (turn || count === n ? j : Math.round(j * (n - 1) / (count - 1))), time = (j) => Math.round(100 * j * n / (count * (turn ? 20 : fps)));
+    return list.length && {
+      count, cs: (j) => Math.max(2, time(j + 1) - time(j)),
+      shot(j) {
+        const keep = [R, C, D, frames, cur, sel];
+        [R, C, D] = view; frames = list; cur = turn ? 0 : at(j); built = false;
+        if (turn) R = mul(rotY(2 * Math.PI * j / count), R);
+        const c = photo(edge);
+        [R, C, D, frames, cur, sel] = keep; built = false; render();
+        return c;
+      },
+    };
   }
   function draw() { if (!dirty) { dirty = true; requestAnimationFrame(render); } }
 
@@ -511,7 +619,7 @@ export function createViewer(host, opts = {}) {
     lab.textContent = m.kind === 'distance' ? m.value.toFixed(3) + ' Å' : Number.isNaN(m.value) ? 'undefined' : m.value.toFixed(1) + '°';
     lab.style.display = 'block'; lab.style.left = q[0] + 'px'; lab.style.top = q[1] + 'px';
   }
-  const emitSel = () => { built = false; draw(); };
+  const emitSel = () => { built = false; draw(); selCbs.forEach((cb) => cb()); };
 
   const ptrs = new Map(); let moved = 0;
   const rect = () => canvas.getBoundingClientRect();
@@ -522,7 +630,7 @@ export function createViewer(host, opts = {}) {
   let spin = 0;
   function spinTick() { if (!spin) return; R = mul(rotY(0.004), R); draw(); requestAnimationFrame(spinTick); }
   function setAutoRotate(b) { const was = spin; spin = b ? 1 : 0; if (spin && !was) requestAnimationFrame(spinTick); return api; }
-  let vel = [0, 0], velT = 0, glide = 0, dragEdit = false, edited = false;
+  let vel = [0, 0], velT = 0, glide = 0, dragEdit = false, edited = false, moveMode = false, grab = null;     // grab: the atom a plain drag began on
   function moveSel(dx, dy) { // rigid move of the selection in the screen plane, at its mean depth
     const P = frames[cur].positions, c = [0, 0, 0];
     for (const i of sel) { const q = pos(i); for (let k = 0; k < 3; k++) c[k] += q[k] / sel.length; }
@@ -549,6 +657,12 @@ export function createViewer(host, opts = {}) {
     canvas.setPointerCapture(e.pointerId); canvas.focus({ preventScroll: true });
     tip.style.display = 'none'; glide = 0; vel = [0, 0]; velT = 0; ptrs.set(e.pointerId, [e.clientX, e.clientY]); if (ptrs.size === 1) moved = 0; else moved = 99;
     dragEdit = ptrs.size === 1 && e.pointerType === 'mouse' && (e.button === 0 || e.button === 2 && e.ctrlKey) && (e.ctrlKey || e.metaKey || e.altKey) && sel.length > 0 && !!onEdit && (!canEdit || canEdit());
+    grab = null;
+    if (moveMode && ptrs.size === 1 && e.button === 0 && !(e.shiftKey || e.ctrlKey || e.metaKey || e.altKey)) {
+      const r = rect(), i = pick(e.clientX - r.left, e.clientY - r.top);
+      if (i >= 0) { grab = { i, x: e.clientX, y: e.clientY }; dragEdit = true; }
+    }
+    if (ptrs.size > 1) grab = null;
     if (dragEdit) { pause(); follow = false; frames[cur] = { ...frames[cur], positions: Float64Array.from(frames[cur].positions) }; }
   });
   canvas.addEventListener('pointermove', (e) => {
@@ -557,7 +671,12 @@ export function createViewer(host, opts = {}) {
     const nw = [e.clientX, e.clientY];
     if (ptrs.size === 1) {
       const dx = nw[0] - old[0], dy = nw[1] - old[1]; moved += Math.abs(dx) + Math.abs(dy);
-      if (dragEdit) moveSel(dx, dy);
+      if (dragEdit && grab) {     // nothing moves until it is more than a click
+        if (moved >= (e.pointerType === 'mouse' ? 5 : 14)) {
+          if (!sel.includes(grab.i)) { sel = [grab.i]; emitSel(); }
+          moveSel(edited ? dx : nw[0] - grab.x, edited ? dy : nw[1] - grab.y);
+        }
+      } else if (dragEdit) moveSel(dx, dy);
       else if (e.buttons & 2 || e.shiftKey || e.buttons & 4) panBy(dx, dy); else { rotBy(dx, dy); const t = performance.now(), dt = Math.max(8, t - (velT || t - 16)); vel = [0.6 * vel[0] + 0.4 * dx / dt, 0.6 * vel[1] + 0.4 * dy / dt]; velT = t; }
       tip.style.display = 'none';
     } else if (ptrs.size === 2) {
@@ -568,10 +687,14 @@ export function createViewer(host, opts = {}) {
   });
   const up = (e) => {
     if (!ptrs.delete(e.pointerId)) return;
-    if (!ptrs.size && dragEdit) { dragEdit = false; if (edited) { edited = false; onEdit(Array.from(frames[cur].positions)); } return; }
+    if (!ptrs.size && dragEdit) {
+      dragEdit = false;
+      if (edited) { edited = false; onEdit(Array.from(frames[cur].positions)); return; }
+      if (!grab) return;      // a plain click on an atom in move mode still selects it
+    }
     if (!ptrs.size && moved >= 5 && e.type === 'pointerup' && performance.now() - velT < 80 && Math.hypot(...vel) > 0.08) { glideTick(performance.now()); }
     velT = 0;
-    if (moved < 5 && e.type === 'pointerup' && !ptrs.size) {
+    if (moved < (e.pointerType === 'mouse' ? 5 : 14) && e.type === 'pointerup' && !ptrs.size) {     // a finger jitters
       const r = rect(), i = pick(e.clientX - r.left, e.clientY - r.top);
       if (pickCbs.length) { pickCbs.forEach((cb) => cb(i)); return; }
       if (i < 0) sel = e.shiftKey ? sel : []; else if (e.shiftKey) sel = sel.includes(i) ? sel.filter((x) => x !== i) : [...sel, i]; else sel = sel.length === 1 && sel[0] === i ? [] : [i];
@@ -579,7 +702,7 @@ export function createViewer(host, opts = {}) {
     }
   };
   canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up);
-  canvas.addEventListener('pointerleave', () => { tip.style.display = 'none'; if (lastHover >= 0) { lastHover = -1; hoverCbs.forEach((cb) => cb(-1)); } });
+  canvas.addEventListener('pointerleave', () => { tip.style.display = 'none'; });
   const stacked = matchMedia('(max-width: 960px)');   // the page scrolls there: zoom needs Ctrl (trackpad pinch sends it)
   canvas.addEventListener('wheel', (e) => { if (stacked.matches && !e.ctrlKey) return; e.preventDefault(); glide = 0; zoomBy(Math.exp(Math.max(-100, Math.min(100, e.deltaY)) * 0.0012)); }, { passive: false });
   canvas.addEventListener('dblclick', () => resetView());
@@ -592,7 +715,6 @@ export function createViewer(host, opts = {}) {
     if (hovTimer) return; const r = rect(), x = e.clientX - r.left, y = e.clientY - r.top;
     hovTimer = requestAnimationFrame(() => {
       hovTimer = 0; const i = pick(x, y), f = frames[cur];
-      if (i !== lastHover) { lastHover = i; hoverCbs.forEach((cb) => cb(i)); }
       if (i < 0 || !f) { tip.style.display = 'none'; return; }
       const p = pos(i), F = f.forces && f.forces.length >= 3 * i + 3 ? Math.hypot(f.forces[3 * i], f.forces[3 * i + 1], f.forces[3 * i + 2]) : null;
       tip.textContent = `${SYM[f.numbers[i] - 1] || f.numbers[i]} #${i}  (${p.map((v) => v.toFixed(2)).join(', ')})` + (F === null ? '' : `  |F| ${F.toFixed(3)}`);
@@ -615,7 +737,7 @@ export function createViewer(host, opts = {}) {
 
   function show(i) {
     cur = Math.max(0, Math.min(frames.length - 1, i)); built = false; sel = sel.filter((k) => frames[cur] && k < frames[cur].numbers.length);
-    sync(); draw(); frameCbs.forEach((cb) => cb(cur));
+    sync(); draw(); frameCbs.forEach((cb) => cb(cur)); selCbs.forEach((cb) => cb());
   }
   function setFrames(fs, keep) { frames = Array.from(fs); if (!keep) { sel = []; touched = false; fit(); } cur = 0; follow = frames.length <= 1; show(0); return Promise.resolve(); }
   function appendFrame(f) {
@@ -637,15 +759,17 @@ export function createViewer(host, opts = {}) {
   const api = {
     setFrames, appendFrame, replaceLast, setFrame, clear, play, pause, setStyle, resetView, setDark, setAutoRotate, setOrthographic,
     project: (i) => project(Array.isArray(i) ? i : pos(i)), positions: () => Array.from(frames[cur].positions),
-    snapshot: () => new Promise((res) => { render(); canvas.toBlob(res, 'image/png'); }),
+    snapshot: () => new Promise((res) => { render(); canvas.toBlob(res, 'image/png'); }), photo: (all) => photo(0, all), film,
+    setMoveMode(b) { moveMode = !!b; return api; },
     setFps(f) { fps = f; if (playing) { pause(); play(); } return api; },
     setLoop(b) { loop = !!b; return api; },
     showForces(b) { forces = !!b; built = false; draw(); return api; },
     showCell(b) { cell = !!b; built = false; draw(); return api; },
     setOverlay(o) { ov = o || null; built = false; draw(); return api; },
     fitTo(pts) { fitPts = pts && pts.length ? pts : null; touched = false; fit(); built = false; draw(); return api; },
+    selection: () => sel.slice(), frame: () => frames[cur], select(ids) { sel = [...ids]; emitSel(); return api; },
+    onSelect: (cb) => { selCbs.push(cb); return () => (selCbs = selCbs.filter((x) => x !== cb)); },
     onPick: (cb) => { pickCbs.push(cb); return () => (pickCbs = pickCbs.filter((x) => x !== cb)); },
-    onHover: (cb) => { hoverCbs.push(cb); return () => (hoverCbs = hoverCbs.filter((x) => x !== cb)); },
     onView: (cb) => { viewCbs.push(cb); return () => (viewCbs = viewCbs.filter((x) => x !== cb)); },
     onFrame: (cb) => { frameCbs.push(cb); return () => (frameCbs = frameCbs.filter((x) => x !== cb)); },
   };

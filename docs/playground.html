@@ -12,6 +12,7 @@
   <script src="assets/site.js" defer></script>
   <script src="assets/playground/plots.js" defer></script>
   <script src="assets/playground/reference.js" defer></script>
+  <script src="assets/playground/database.js" defer></script>
   <script src="assets/playground/app.js" defer></script>
 </head>
 <body>
@@ -29,12 +30,17 @@
         <div class="gate" id="gate">
           <div class="gate-box">
             <h2>ASE and ILMlip, in your browser</h2>
-            <p id="gate-text">The first visit downloads about 40 MB (Python, ASE and the ILMlip engine). It is cached afterwards. Structures and files you load stay on your device; names and SMILES you look up are sent to PubChem and NCI, and the libraries load from public CDNs.</p>
+            <p id="gate-text">The first visit downloads about 40 MB (Python, ASE and the ILMlip engine). It is cached afterwards. Structures and files you load stay on your device; names and SMILES you look up are sent to PubChem and NCI, database searches to Alexandria or Materials Cloud, and the libraries load from public CDNs.</p>
             <div class="bar" id="load-bar" role="progressbar" aria-label="Loading progress" aria-valuemin="0" aria-valuemax="100" hidden><i></i></div>
             <p class="small" id="load-text" aria-live="polite"></p>
             <p class="small" id="gate-licence">ILMlip and its models are free for noncommercial use under the <a href="https://github.com/jhaens/ilmlip/blob/main/LICENSE.md" target="_blank" rel="noopener">PolyForm Noncommercial License 1.0.0</a>. Commercial use needs a separate licence. By starting you agree to use it under these terms.</p>
             <button type="button" class="btn primary" id="start">Start</button>
           </div>
+        </div>
+        <div class="selmenu" id="selmenu" role="group" aria-label="Selected atoms" hidden>
+          <span id="sel-n"></span>
+          <button type="button" id="sel-delete">Delete</button>
+          <form id="sel-change"><input type="text" id="sel-symbol" aria-label="New element" placeholder="Element" autocomplete="off" spellcheck="false" maxlength="2"><button type="submit">Change element</button></form>
         </div>
         <div class="drop" id="drop" hidden>Drop a structure file</div>
       </div>
@@ -83,8 +89,11 @@
           <div id="build"></div>
           <div class="row"><button type="button" class="btn" id="b-lookup" hidden>Generate 3D</button><span class="hint" id="b-status" role="status" aria-live="polite">Changes build the structure right away.</span></div>
           <p class="small" id="b-lookup-note" hidden>The text is sent to PubChem / NCI.</p>
+          <div class="results" id="b-results" role="group" aria-label="Search results" hidden></div>
+          <div id="b-repeat" hidden></div>
         </details>
         <p class="info" id="s-info" aria-live="polite">No structure yet.</p>
+        <p class="small">Click or tap an atom in the viewer to delete it or change its element (Shift+click selects more).</p>
         <p class="small" id="s-note"></p>
         <p class="warn" id="s-warn" hidden></p>
       </section>
@@ -128,13 +137,33 @@
       <section class="pn" aria-labelledby="h-res">
         <h2 id="h-res"><span>4</span> Results</h2>
         <div id="plots" class="plots"></div>
+        <div class="row"><button type="button" class="btn" id="neb-saddle" hidden></button></div>
         <div class="table"><table id="props" hidden><caption class="sr">Properties of the current frame</caption><tbody></tbody></table></div>
         <details class="more" id="log-box" hidden><summary>Output</summary><pre tabindex="0"><code id="log"></code></pre></details>
+        <details class="more" id="an" hidden><summary>Analysis</summary>
+          <p class="small" id="an-info"></p>
+          <div id="an-form">
+            <div class="fld"><label for="an-kind">Analysis</label><select id="an-kind"><option value="msd">MSD and diffusion</option><option value="vacf">Velocity autocorrelation</option><option value="rotation">Bond rotation</option><option value="rdf">Radial distribution</option></select></div>
+            <div class="fld" id="an-pair-box" hidden><label for="an-pair">Elements</label><select id="an-pair"></select></div>
+            <div class="fld"><label for="an-skip">Skip first (ps)</label><input type="number" id="an-skip" value="0" min="0" step="0.1"></div>
+            <div class="row"><button type="button" class="btn" id="an-go">Compute</button><span class="hint" id="an-status" role="status" aria-live="polite"></span></div>
+          </div>
+          <div class="plots" id="an-plots"></div>
+          <div id="an-fit" hidden>
+            <div class="table"><table id="an-d"><caption class="sr">Diffusion coefficients from the fit</caption><tbody></tbody></table></div>
+            <p class="small">MSD(t) = ⟨|r(t<sub>0</sub> + t) − r(t<sub>0</sub>)|²⟩ ≈ 6 D t + c, so D = slope / 6. Drag the two black ticks at the ends of the fit line (or focus one and use the arrow keys) to set the fit range.</p>
+          </div>
+          <div class="table"><table id="an-tau" hidden><caption class="sr">Decay times</caption><tbody></tbody></table></div>
+          <p class="warn" id="an-note" hidden></p>
+          <p class="small" id="an-tidy">MSD and autocorrelations are computed with <a href="https://pypi.org/project/tidynamics/" target="_blank" rel="noopener">tidynamics</a>.</p>
+          <div class="row"><button type="button" class="btn" id="an-csv" hidden>Download CSV</button></div>
+        </details>
         <div class="dl" role="group" aria-label="Downloads">
           <button type="button" class="btn" data-fmt="extxyz">extxyz</button>
           <button type="button" class="btn" data-fmt="xyz">xyz</button>
           <button type="button" class="btn" data-fmt="traj">traj</button>
           <button type="button" class="btn" data-fmt="poscar">POSCAR</button>
+          <button type="button" class="btn" id="photo" aria-label="Save the view as a PNG image" title="Save the view as a PNG with a transparent background">📷</button>
           <button type="button" class="btn" id="share">Copy link</button>
         </div>
         <p class="dl" role="group" aria-label="Export">Export as
@@ -173,9 +202,17 @@
 
       <section class="pn" id="sa" aria-labelledby="h-sa" hidden>
         <h2 id="h-sa">Saddle point</h2>
-        <div class="table"><table id="sa-table"><caption class="sr">Result of the dimer search</caption><tbody></tbody></table></div>
+        <div class="table"><table id="sa-table"><caption class="sr">Result of the saddle point search</caption><tbody></tbody></table></div>
         <p class="warn" id="sa-note" hidden></p>
-        <div class="row"><button type="button" class="btn" id="sa-csv">Download CSV of the lowest eigenvalues</button></div>
+        <div class="row"><button type="button" class="btn" id="sa-mode" hidden></button><button type="button" class="btn" id="sa-csv">Download CSV of the lowest eigenvalues</button></div>
+      </section>
+
+      <section class="pn" id="ad" aria-labelledby="h-ad" hidden>
+        <h2 id="h-ad">Adsorption energy</h2>
+        <div class="table"><table id="ad-table"><caption class="sr">Adsorption energy and the energies it comes from</caption><tbody></tbody></table></div>
+        <p class="small">E<sub>ads</sub> = E(slab + molecule) − E(slab) − E(molecule)</p>
+        <p class="warn" id="ad-note" hidden></p>
+        <div class="row"><button type="button" class="btn" id="ad-csv">Download CSV</button></div>
       </section>
 
       <section class="pn" id="eos" aria-labelledby="h-eos" hidden>
